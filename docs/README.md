@@ -18,6 +18,9 @@ canonical copy and adjust repository-relative links during publication.
 4. [The awk action guide](awk.md) covers numeric reports, fields, arrays,
    formatting, loops, and the differences from a full POSIX awk.
 
+5. [Using se from AI agents](mcp.md) sets up the MCP server and describes its
+   tools and limits.
+
 The remaining pages are for checking claims and maintaining the project:
 
 - [Compatibility notes](compatibility.md) list the size of the parity corpus

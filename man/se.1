@@ -1,4 +1,4 @@
-.Dd August 23, 2026
+.Dd December 21, 2026
 .Dt SE 1
 .Os
 .Sh NAME
@@ -10,8 +10,17 @@
 .Op Fl n
 .Op Fl i Ns Op = Ns Ar suffix
 .Op Fl w
-.Ar program
+.Op Fl H
+.Op Fl -diff
+.Op Fl -exit-status
+.Op Fl r Oo Fl g Ar glob Oc Oo Fl -hidden Oc Oo Fl -no-ignore Oc
+.Op Fl v Ar name Ns = Ns Ar value
+.Brq Fl f Ar progfile | Ar program
 .Op Ar file ...
+.Nm
+.Fl -mcp
+.Op Fl -read-only
+.Op Ar directory ...
 .Nm
 .Fl -print-man
 .Nm
@@ -28,6 +37,10 @@ With no
 .Ar file ,
 .Nm
 reads standard input.
+So does a
+.Ar file
+named
+.Sq - .
 Named files are processed in argument order.
 A program beginning with
 .Ql /
@@ -47,6 +60,17 @@ finished.
 .It Fl E
 Accepted for compatibility.
 Extended regular-expression syntax is already enabled.
+.It Fl f Ar progfile
+Read the program from
+.Ar progfile .
+A
+.Ql #
+between commands starts a comment.
+.It Fl v Ar name Ns = Ns Ar value
+Assign an awk variable before
+.Cm BEGIN .
+.It Fl -exit-status
+Exit 1 if nothing was printed or edited.
 .It Fl i Ns Op = Ns Ar suffix
 Rewrite each named file atomically.
 Standard input is not allowed with this option.
@@ -55,6 +79,53 @@ When
 is present, copy the original to
 .Pa file Ns Ar suffix
 before replacing it.
+.It Fl r , -recursive
+Process the files under each directory, or under the current directory if no
+.Ar file
+is given.
+Files are visited in sorted order.
+Files excluded by
+.Pa .gitignore
+or
+.Pa .ignore ,
+hidden files, binary files, symbolic links, and
+.Pa .git
+are skipped.
+Implies
+.Fl H .
+.It Fl g , -glob Ar glob
+With
+.Fl r ,
+process only files matching
+.Ar glob ,
+or none matching it if it begins with
+.Sq \&! .
+May be repeated.
+.It Fl -hidden
+With
+.Fl r ,
+include hidden files.
+.It Fl -no-ignore
+With
+.Fl r ,
+include ignored files.
+.It Fl H , -locations
+Prefix each view printed by
+.Cm p
+or
+.Cm =
+with its file name and line number.
+.It Fl -diff
+Print a unified diff of the edits and change no file.
+.It Fl -mcp
+Serve AI agents over the Model Context Protocol on standard input and output.
+Only files under each
+.Ar directory ,
+or under the current directory, can be used.
+.It Fl -read-only
+With
+.Fl -mcp ,
+offer no tool that changes files.
 .It Fl n
 Accepted for sed compatibility.
 .Nm
@@ -180,6 +251,11 @@ A literal dollar sign.
 A literal ampersand.
 .It Cm \en , \et , \er , \e\e , \exNN
 Control characters, a backslash, or one byte written in hexadecimal.
+.It Cm \eU , \eL , \eE
+Upper- or lowercase the text up to
+.Cm \eE .
+.It Cm \eu , \el
+Upper- or lowercase the next character.
 .El
 .Sh ACTIONS AND CONTROL
 .Bl -tag -width Ds
@@ -220,33 +296,37 @@ It supports
 .Cm BEGIN
 and
 .Cm END
-blocks, ordinary statements, fields
+blocks, pattern-action rules, user functions, regular-expression matching with
+.Cm ~
+and
+.Cm !~ ,
+fields
 .Cm $0
 through
 .Cm $NF ,
 computed fields, variables, associative arrays, and control flow.
 .Pp
 The predefined record values are
-.Cm NR
+.Cm NR , FNR , NF ,
 and
-.Cm NF .
+.Cm FILENAME .
 The field and output separators are
 .Cm FS , OFS ,
 and
 .Cm ORS .
 A default
 .Cm FS
-of one space splits on runs of Unicode whitespace and trims the ends.
-A one-character or multi-character separator is literal.
+of one space splits on runs of blanks and trims the ends.
+A one-character separator is literal; a longer one is a regular expression.
 .Pp
 Supported control statements are
-.Cm if , else , while , for , break , continue ,
+.Cm if , else , while , do , for , break , continue , next , exit ,
 and
-.Cm next .
+.Cm return .
 Associative arrays may be traversed with
 .Ql for (key in array) .
 Supported string functions include
-.Cm length , substr , index , tolower , toupper , split ,
+.Cm length , substr , index , match , sub , gsub , tolower , toupper , split ,
 and
 .Cm sprintf .
 Numeric functions include
@@ -254,11 +334,12 @@ Numeric functions include
 and
 .Cm srand .
 .Pp
-This is not a complete POSIX awk.
-It does not implement regex-valued expressions, user functions,
+Unlike POSIX awk it has no
 .Cm getline ,
-redirection, or the full set of special variables.
-Use a full awk implementation when a program needs those features.
+redirection, pipes, or
+.Cm system .
+Regular-expression alternation takes the first matching alternative, not the
+longest.
 .Sh LINE RECORDS
 Use
 .Ql x/.*\en?/
@@ -295,11 +376,23 @@ is set.
 Default per-user manual path otherwise.
 .El
 .Sh EXIT STATUS
-.Ex -std se
-A successful no-match search exits zero and prints nothing.
-This differs from grep, where status 1 means no selected lines.
-Parse errors, invalid regular expressions, input errors, and runtime awk errors
-produce a non-zero status and a diagnostic on standard error.
+.Bl -tag -width Ds
+.It 0
+Success, including a search that found nothing.
+.It 1
+Nothing was printed or edited, and
+.Fl -exit-status
+was given.
+.It 2
+The program is invalid, an input could not be read, output could not be
+written, or an awk action failed.
+A diagnostic is on standard error.
+Remaining files are still processed after one that cannot be read.
+.El
+.Pp
+An awk
+.Cm exit
+statement with a value overrides these.
 .Sh EXAMPLES
 .Ss Find lines
 .\" tested: readme.search
@@ -488,17 +581,18 @@ socket closed
 .Ed
 .Sh FILE SELECTION
 .Nm
-does not traverse directories or read ignore files.
-Pass named files directly, use
+does not enter directories unless
+.Fl r
+is given:
+.Bd -literal -offset indent
+$ se -r '/unsafe/' src
+$ se -r -g '*.rs' --diff 's/old/new/g' src
+.Ed
+.Pp
+For other selections use
 .Xr find 1
 with
-.Cm -exec ,
-or use
-.Xr rg 1
-with
-.Cm --files -0
-and a NUL-safe shell loop.
-The command does not add file-name prefixes to output.
+.Cm -exec .
 .Pp
 Decompress archives before passing them to standard input, for example with
 .Xr gzip 1
@@ -517,16 +611,18 @@ new=1
 .Pp
 The replacement is written to a sibling temporary file, synchronized, and
 renamed over the original.
-The original file mode is preserved.
+The mode, extended attributes, and ACL are preserved, and the owner if permitted;
+other hard links keep the old contents.
+A file that another program changed in the meantime is reported and not replaced.
+Also, a symbolic link stays a link: the file
+it points to is replaced.
 A file with no mutations is left untouched.
 .Sh LIMITATIONS
 The regular-expression engine does not support look-around or pattern
 backreferences.
 Tree navigation counts brackets and does not parse strings or comments.
 The concept selector uses a static lexicon, not contextual classification.
-Recursive traversal, file-name labels, source line numbers, surrounding
-context, and grep's three-state exit contract remain jobs for other tools.
-The awk action omits several POSIX and GNU awk features described above.
+Lines around a match cannot be printed.
 .Sh SEE ALSO
 .Xr awk 1 ,
 .Xr grep 1 ,

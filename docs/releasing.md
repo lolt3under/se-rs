@@ -46,7 +46,7 @@ Release or Homebrew formula is later removed.
 
 Open **Actions**, choose **Publish release**, select **Run workflow**, leave the
 branch set to `main`, and enter the version without a `v` prefix. For version
-0.2.0, enter `0.2.0`, not `v0.2.0`.
+1.0.0, enter `1.0.0`, not `v1.0.0`.
 
 The workflow refuses to continue unless:
 
@@ -63,10 +63,10 @@ is `VERSION`.
 
 ## Verify the result
 
-Replace `0.1.0` below with the released version:
+Replace `1.0.0` below with the released version:
 
 ```sh
-cargo install se-rs --version 0.1.0 --locked
+cargo install se-rs --version 1.0.0 --locked
 se --version
 se --install-man
 printf 'skip\nmatch\n' | se '/match/'
@@ -78,7 +78,7 @@ brew audit --strict lolt3under/tap/se
 man se
 ```
 
-Check that the output of `se --version` is `se 0.1.0` and that the search prints
+Check that the output of `se --version` is `se 1.0.0` and that the search prints
 `match`. Then verify that the GitHub Release contains the `.crate` archive and
 `SHA256SUMS`, and that `Formula/se.rb` in the tap contains the same version and
 digest. The Homebrew installation must also contain `share/man/man1/se.1`.

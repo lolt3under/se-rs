@@ -17,6 +17,30 @@ struct Case {
 
 const CASES: &[Case] = &[
     Case {
+        id: "awk.pattern",
+        program: r"x/.*\n?/ @{ $2 ~ /^ma/ { print $1 } }",
+        input: b"ada math 91\nlin art 72\ngrace math 88\n",
+        expected: b"ada\ngrace\n",
+    },
+    Case {
+        id: "awk.gsub",
+        program: r#"x/.*\n?/ @{ n = gsub(/-/, "<&>"); print n, $0 }"#,
+        input: b"a-b-c\n",
+        expected: b"2 a<->b<->c\n",
+    },
+    Case {
+        id: "awk.function",
+        program: r"x/.*\n?/ @{ function fact(n) { return n < 2 ? 1 : n * fact(n - 1) } { print fact($1) } }",
+        input: b"5\n10\n",
+        expected: b"120\n3628800\n",
+    },
+    Case {
+        id: "language.case",
+        program: r"s/(\w+) (\w+)/\U$1\E \u$2/",
+        input: b"nasa budget\n",
+        expected: b"NASA Budget\n",
+    },
+    Case {
         id: "readme.search",
         program: r"/error/i",
         input: b"ready\nERROR disk full\nretry\n",

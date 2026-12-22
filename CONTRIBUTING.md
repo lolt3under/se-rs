@@ -45,6 +45,31 @@ a matching case in `tests/documentation.rs`. Examples in `man/se.1` use
 `.\" tested: ID`. The marker check prevents the manuals from drifting away from
 the binary.
 
+`tests/files.rs` covers in-place safety, directory walks, and diffs.
+`tests/mcp.rs` talks to the MCP server as a client would. Tool descriptions and
+`src/mcp/guide.md` are read by models: keep them short and every example correct.
+
+### Randomized tests
+
+`tests/properties.rs` checks rules that hold for every program: no panic, the
+optimizer changes nothing, chained substitutions equal separate runs. Run it
+longer, or on new cases, before touching the matcher, optimizer, or edit code:
+
+```sh
+SE_FUZZ_ITERS=20 SE_FUZZ_SEED=$RANDOM cargo test --release --test properties
+```
+
+The coverage-guided targets need nightly Rust and `cargo install cargo-fuzz`:
+
+```sh
+cargo +nightly fuzz run -s none program -- -dict=fuzz/se.dict -max_total_time=300
+```
+
+Targets are `program`, `awk`, `generated`, and `substitute`. `-s none` skips the
+address sanitizer, which costs most of the throughput and finds little in a
+codebase with this little `unsafe`; drop it after changing `unsafe` code. Turn
+every crash into an ordinary test.
+
 ## Compatibility changes
 
 The regular suite must stay green:
@@ -53,7 +78,7 @@ The regular suite must stay green:
 env CARGO_TARGET_DIR=/tmp/se-target cargo test --test compatibility --locked
 ```
 
-The ignored audit reports behavior that is intentionally not implemented yet:
+The ignored audit reports the permanent differences:
 
 ```sh
 env CARGO_TARGET_DIR=/tmp/se-target \

@@ -39,6 +39,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --all-targets --all-features --locked
 
+  fuzz:
+    name: Fuzz briefly
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo test --release --test properties --locked
+        env:
+          SE_FUZZ_ITERS: 10
+          SE_FUZZ_SEED: ${{ github.run_number }}
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Run each target for a minute
+        run: |
+          for target in program awk generated substitute; do
+            cargo +nightly fuzz run -s none "$target" -- \
+              -dict=fuzz/se.dict -max_len=400 -timeout=20 -max_total_time=60
+          done
+
   msrv:
     name: Rust 1.85
     runs-on: ubuntu-latest

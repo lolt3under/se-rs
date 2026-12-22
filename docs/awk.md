@@ -6,9 +6,9 @@
 stream. It is meant for arithmetic, columns, counters, associative arrays, and
 formatted reports after structural selection.
 
-It is not a complete POSIX awk. In particular, it has no regex match operators,
-`getline`, user-defined functions, or redirection. Use `se` selectors for
-matching and the shell for files and pipes.
+The language is POSIX awk without the parts that do their own input and output:
+there is no `getline`, no redirection or pipes, and no `system()`. Use the shell
+for files and pipes.
 
 ## Records come from the structural pipeline
 
@@ -42,10 +42,25 @@ The text between `@{` and its matching `}` is parsed as awk source. It may
 contain:
 
 - `BEGIN { ... }` blocks, run before the first record;
-- ordinary statements, run once per record;
-- `END { ... }` blocks, run after the last record.
+- pattern-action rules such as `$3 > 10 { print $1 }` or `/start/, /end/`; a
+  pattern without a block prints the record;
+- plain statements outside any block, run once per record;
+- `END { ... }` blocks, run after the last record;
+- `function name(params) { ... }` definitions.
 
-Braces in a double-quoted string or after an awk `#` comment do not close the
+Statements end at a newline or semicolon. A line may continue after a comma,
+`{`, `&&`, `||`, `do`, `else`, or a trailing backslash.
+
+At the top level of a program, `BEGIN` and `END` run once per invocation, however
+many files are named. Inside a `{ ... }` block they run once per execution of the
+block, and variables keep their values between executions.
+
+`-v name=value` on the `se` command line assigns a variable before `BEGIN`.
+
+An expression on its own is a pattern, not a statement: `$1 > 5` prints matching
+records, as in awk.
+
+Braces in a double-quoted string, in a regex, or after an awk `#` comment do not close the
 outer action. Quote the complete `se` program with single quotes in the shell.
 
 ## Records and fields
@@ -63,19 +78,22 @@ $ printf 'alpha beta gamma\none two\n' |
 2 2 one two
 ```
 
-The predefined read-only values are:
+The predefined variables are:
 
 | Variable | Value |
 |---|---|
 | `NR` | number of records received by this awk action |
+| `FNR` | the same, restarting at each input file |
 | `NF` | number of fields in the current record |
+| `FILENAME` | current input; empty for standard input |
+| `RSTART`, `RLENGTH` | position and length found by the last `match()` |
+| `ENVIRON` | array of environment variables |
 
 `NF` may be assigned. Shrinking it drops fields; growing it adds empty fields
 and rebuilds `$0` with `OFS`. Assigning `$0` resplits the new record. Assigning
 `$n` updates that field and rebuilds `$0`.
 
-Unlike a full awk, `FNR`, `FILENAME`, `ARGC`, and `ARGV` are not provided. The
-outer CLI owns file iteration.
+`ARGC` and `ARGV` are not provided. The outer CLI owns file iteration.
 
 ## Field splitting
 
@@ -83,13 +101,13 @@ outer CLI owns file iteration.
 
 | `FS` value | Rule |
 |---|---|
-| one space, the default | split on runs of Unicode whitespace; trim ends |
-| empty string | split into Unicode scalar values |
+| one space, the default | split on runs of spaces, tabs, and newlines; trim ends |
+| empty string | split into characters |
 | one character | split at that character and keep empty interior/end fields |
-| several characters | split on that literal string |
+| several characters | a regular expression; split at each match |
 
-A multi-character `FS` is not a regular expression. `FS="[,:]+"` means that
-exact five-character separator, not "one or more comma/colon characters."
+`FS="[,:]+"` therefore means "one or more comma or colon characters", and
+`FS="|"` is a literal bar. A new `FS` applies from the next record on.
 
 `OFS` is inserted between arguments to `print` and between fields when `$0` is
 rebuilt. It defaults to one space. `ORS` follows every `print` and defaults to
@@ -111,9 +129,14 @@ ASCII file-separator character.
 
 ## Values and conversion
 
-Values are numbers, strings, or uninitialized. Arithmetic converts an operand
-to a number. Concatenation converts it to a string. Comparisons are numeric when
-both operands carry numeric values; otherwise they compare strings.
+Values are numbers, strings, or uninitialized. Strings are bytes: input that is
+not valid UTF-8 passes through unchanged, and each invalid byte counts as one
+character.
+
+Arithmetic converts an operand to a number. Concatenation converts it to a
+string. Input that looks like a number, such as a field, a `split` element, or a
+`-v` value, compares as one: `$1 == 1` holds for `1.0`. A string constant never
+does, so `"10" < "9"` is true. Strings compare by byte value, not by locale.
 
 Uninitialized values are useful for counters:
 
@@ -126,9 +149,8 @@ They are dangerous when initializing a minimum from data that may be positive
 or negative. Use `NR == 1` for the first record rather than assuming zero is a
 valid starting minimum.
 
-Numeric output uses a fixed `%.6g`-style conversion. `CONVFMT` and `OFMT` are
-not implemented as special variables; use `printf` when the format is part of
-the contract.
+Integers print in full. Other numbers are converted with `OFMT` by `print` and
+with `CONVFMT` elsewhere; both default to `%.6g`.
 
 ## Operators
 
@@ -140,7 +162,9 @@ From high to low precedence, the useful families are:
 - multiplication, division, and remainder: `* / %`;
 - addition and subtraction: `+ -`;
 - string concatenation by adjacency;
-- comparisons `< <= > >= == !=` and membership `key in array`;
+- comparisons `< <= > >= == !=`;
+- regex match `~` and `!~`, whose right side is `/regex/` or a string;
+- membership `key in array` and `(i, j) in array`;
 - logical `&&` and `||`;
 - ternary `condition ? yes : no`;
 - assignment `= += -= *= /= %= ^=`.
@@ -205,8 +229,16 @@ ada 91
 grace 88
 ```
 
-For regex filtering, select views before `@{ ... }`. The awk action does not
-implement `~` or `!~`.
+For regex filtering, either select views before `@{ ... }`, which is faster, or
+use a pattern:
+
+<!-- tested: awk.pattern -->
+```console
+$ printf 'ada math 91\nlin art 72\ngrace math 88\n' |
+> se 'x/.*\n?/ @{ $2 ~ /^ma/ { print $1 } }'
+ada
+grace
+```
 
 ### Find minimum and maximum
 
@@ -260,9 +292,8 @@ $ printf 'red\nblue\nred\ngreen\n' |
 3
 ```
 
-`for (key in array)` visits every current key, but order comes from a hash map
-and is not stable. Pipe printed keys to `sort` when people or scripts need a
-defined order.
+`for (key in array)` visits keys in the order they were first created. Other awks
+do not promise any order, so do not rely on it in a program meant to be portable.
 
 ## Control flow
 
@@ -272,15 +303,19 @@ The interpreter supports:
 if (condition) statement
 if (condition) statement else statement
 while (condition) statement
+do statement while (condition)
 for (init; condition; post) statement
 for (key in array) statement
 break
 continue
 next
+exit [status]
+return [value]
 ```
 
 A statement may be a brace block. `next` stops the current record and proceeds
 to the next incoming view. `break` and `continue` outside a loop are errors.
+`exit` stops reading input, runs `END`, and sets the exit status of `se`.
 
 <!-- tested: awk.control -->
 ```console
@@ -295,15 +330,27 @@ cy distinction
 
 | Function | Result |
 |---|---|
-| `length()` or `length(value)` | number of Unicode scalar values |
+| `length()` or `length(value)` | number of characters; of an array, its elements |
 | `substr(text, start)` | text from one-based character position |
 | `substr(text, start, count)` | at most `count` characters |
 | `index(text, needle)` | one-based character position, or zero |
 | `tolower(text)` | Unicode lowercase conversion |
 | `toupper(text)` | Unicode uppercase conversion |
 | `split(text, array)` | split with `FS`, replace array, return field count |
-| `split(text, array, separator)` | split with the stated literal separator |
+| `split(text, array, separator)` | split with a separator or `/regex/`, by the rules for `FS` |
 | `sprintf(format, values...)` | formatted string |
+| `match(text, regex)` | position of the leftmost match, or zero |
+| `sub(regex, text)`, `sub(regex, text, target)` | replace the first match in `$0` or `target` |
+| `gsub(regex, text)`, `gsub(regex, text, target)` | replace all matches; return the count |
+
+In the replacement text of `sub` and `gsub`, `&` is the match and `\\&` in a
+string constant is a literal ampersand.
+
+<!-- tested: awk.gsub -->
+```console
+$ printf 'a-b-c\n' | se 'x/.*\n?/ @{ n = gsub(/-/, "<&>"); print n, $0 }'
+2 a<->b<->c
+```
 
 <!-- tested: awk.strings -->
 ```console
@@ -321,7 +368,21 @@ $ printf 'archive backup.2026.08.tar\n' |
 archive 4 tar
 ```
 
-The separator is literal. A dot here means a dot, not regex "any character."
+A one-character separator is literal. A dot here means a dot, not regex "any
+character".
+
+## User functions
+
+<!-- tested: awk.function -->
+```console
+$ printf '5\n10\n' |
+> se 'x/.*\n?/ @{ function fact(n) { return n < 2 ? 1 : n * fact(n - 1) } { print fact($1) } }'
+120
+3628800
+```
+
+Scalars are passed by value and arrays by reference. Extra parameters serve as
+local variables. Runaway recursion is an error, not a crash.
 
 ## Math functions
 
@@ -340,19 +401,22 @@ The numeric builtins are:
 The generator is deterministic until `srand` is called. Do not use it for
 passwords, tokens, sampling that must resist manipulation, or cryptography.
 
-## What full awk users will miss
+## Differences from other awks
 
-The following syntax is intentionally absent or incomplete:
+Not implemented:
 
-- regex literals, `~`, `!~`, `match`, `sub`, and `gsub`;
-- user-defined `function` and `return`;
-- `getline`, pipes, and file redirection inside awk;
-- `FNR`, `FILENAME`, `ARGC`, `ARGV`, `RSTART`, and `RLENGTH`;
-- special behavior for `CONVFMT` and `OFMT`;
-- regex-valued multi-character `FS`;
-- locale-specific numeric and collation rules.
+- `getline`, `system()`, pipes, and file redirection;
+- `ARGC`, `ARGV`, and `RS` (records are views);
+- GNU extensions such as `gensub`, `strftime`, `asort`, and `length`-prefixed
+  regex operators.
 
-These limits are recorded as executable cases in
-[compatibility notes](compatibility.md). Use full `awk` or `gawk` when a job
-depends on them. The point of `@{ ... }` is to keep common field arithmetic next
-to structural selection, not to hide a partial clone behind a familiar name.
+Behaves differently:
+
+- where alternatives of a regex can match at the same position, the first one
+  wins, as in Perl and ripgrep. POSIX picks the longest: `match("ab", /a|ab/)`
+  sets `RLENGTH` to 1 here and 2 there. Put the longer alternative first;
+- strings compare by byte value regardless of locale;
+- a trailing CR is removed from the record along with the LF.
+
+`tests/awk.rs` pins the language, and `tests/scripts/differential.py` compares
+random programs with the awk installed on the machine.
