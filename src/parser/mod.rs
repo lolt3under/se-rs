@@ -1,17 +1,39 @@
-use crate::core::{Command, FusionInfo, Pipeline};
+use crate::commands::*;
+use crate::core::{Command, Pipeline, Shape};
 use crate::engine::{Flags, StructuralRegex};
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-pub struct Parser<'a> {
+/// Deepest `{ ... }` nesting accepted. Execution recurses once per level.
+const MAX_DEPTH: usize = 200;
+
+/// Settings that come from the command line rather than the program text.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// awk variables assigned before `BEGIN` (`-v name=value`).
+    pub variables: Vec<(String, String)>,
+    /// Abort an awk action after this much work: one unit per statement and
+    /// per 64 bytes of text built. For fuzzing.
+    pub step_limit: Option<u64>,
+    /// Abort awk actions soon after this becomes true.
+    pub interrupt: Option<Arc<AtomicBool>>,
+    /// Leave awk's `ENVIRON` empty, for programs that should not see secrets.
+    pub hide_environment: bool,
+    /// Prefix printed views with `FILE:LINE:`.
+    pub locations: bool,
+}
+
+struct Parser<'a> {
     input: &'a str,
     pos: usize,
+    depth: usize,
+    options: &'a Options,
 }
 
 impl<'a> Parser<'a> {
-    pub fn new(input: &'a str) -> Self {
-        Self { input, pos: 0 }
-    }
-
     fn peek(&self) -> Option<char> {
         self.input[self.pos..].chars().next()
     }
@@ -31,6 +53,17 @@ impl<'a> Parser<'a> {
 
     fn skip_whitespace(&mut self) {
         self.advance_while(|c| c.is_whitespace());
+    }
+
+    /// Skips whitespace, `;`, and `#` comments between commands.
+    fn skip_separators(&mut self) {
+        loop {
+            self.advance_while(|c| c.is_whitespace() || c == ';');
+            if self.peek() != Some('#') {
+                return;
+            }
+            self.advance_while(|c| c != '\n');
+        }
     }
 
     /// Reads a `/regex/`-style delimited segment. The first character is taken
@@ -79,73 +112,18 @@ impl<'a> Parser<'a> {
                 'm' | 'M' => {} // multi-line is the default in se
                 '0'..='9' => {
                     let d = c as usize - '0' as usize;
-                    f.occurrence = Some(f.occurrence.unwrap_or(0).saturating_mul(10) + d);
+                    f.occurrence = Some(
+                        f.occurrence
+                            .unwrap_or(0)
+                            .saturating_mul(10)
+                            .saturating_add(d),
+                    );
                 }
                 _ => break,
             }
             self.pos += c.len_utf8();
         }
         f
-    }
-
-    /// Reads the raw text inside an awk `@{ ... }` action with balanced-brace
-    /// matching, skipping braces inside `"..."` strings and `#` comments. The
-    /// opening `{` has NOT yet been consumed; on return `pos` is past the
-    /// matching `}`.
-    fn read_awk_program(&mut self) -> Result<&'a str> {
-        self.skip_whitespace();
-        if self.peek() != Some('{') {
-            return Err(anyhow!("@ awk action requires a '{{ ... }}' block"));
-        }
-        self.pos += 1; // consume '{'
-        let start = self.pos;
-        let mut depth = 1usize;
-        let mut in_str = false;
-        let mut escaped = false;
-        while let Some(c) = self.peek() {
-            let clen = c.len_utf8();
-            if in_str {
-                if escaped {
-                    escaped = false;
-                } else if c == '\\' {
-                    escaped = true;
-                } else if c == '"' {
-                    in_str = false;
-                }
-                self.pos += clen;
-                continue;
-            }
-            match c {
-                '"' => self.pos += clen,
-                '#' => {
-                    // awk comment to end of line
-                    while let Some(cc) = self.peek() {
-                        if cc == '\n' {
-                            break;
-                        }
-                        self.pos += cc.len_utf8();
-                    }
-                }
-                '{' => {
-                    depth += 1;
-                    self.pos += clen;
-                }
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        let inner = &self.input[start..self.pos];
-                        self.pos += clen; // consume closing '}'
-                        return Ok(inner);
-                    }
-                    self.pos += clen;
-                }
-                _ => self.pos += clen,
-            }
-            if c == '"' {
-                in_str = true;
-            }
-        }
-        Err(anyhow!("@ awk action: unterminated '{{' block"))
     }
 
     /// Parses a `{ ... }` block, assuming the opening `{` has NOT yet been
@@ -155,8 +133,13 @@ impl<'a> Parser<'a> {
         if open != Some('{') {
             return Err(anyhow!("Expected '{{' to open a block"));
         }
+        if self.depth == MAX_DEPTH {
+            bail!("blocks are nested more than {MAX_DEPTH} levels deep");
+        }
         self.pos += 1;
+        self.depth += 1;
         let inner = self.parse_pipeline()?;
+        self.depth -= 1;
         self.skip_whitespace();
         match self.peek() {
             Some('}') => {
@@ -168,15 +151,17 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub fn parse_pipeline(&mut self) -> Result<Pipeline> {
+    fn parse_pattern_with_flags(&mut self) -> Result<StructuralRegex> {
+        let pattern = self.parse_pattern()?;
+        let flags = self.parse_flags();
+        StructuralRegex::compile_with(pattern, flags)
+    }
+
+    fn parse_pipeline(&mut self) -> Result<Pipeline> {
         let mut pipeline = Pipeline::new();
 
         loop {
-            self.skip_whitespace();
-            while self.peek() == Some(';') {
-                self.pos += 1;
-                self.skip_whitespace();
-            }
+            self.skip_separators();
 
             if self.pos >= self.input.len() {
                 break;
@@ -193,32 +178,29 @@ impl<'a> Parser<'a> {
 
             match c {
                 'x' | 'y' | 'z' | 'g' | 'v' => {
-                    let pattern = self.parse_pattern()?;
-                    let flags = self.parse_flags();
-                    let re = StructuralRegex::compile_with(pattern, flags)?;
-                    match c {
-                        // x and z/y are all "split on the match" selectors;
-                        // x keeps the matches, y/z keep the gaps between them.
-                        'x' => pipeline.push(Box::new(crate::commands::ExtractCommand { re })),
-                        'y' | 'z' => pipeline.push(Box::new(crate::commands::YankCommand { re })),
-                        'g' => pipeline.push(Box::new(crate::commands::GlobalCommand { re })),
-                        'v' => pipeline.push(Box::new(crate::commands::NotGlobalCommand { re })),
-                        _ => unreachable!(),
-                    }
+                    let re = self.parse_pattern_with_flags()?;
+                    pipeline.push(match c {
+                        'x' => Box::new(ExtractCommand { re }),
+                        'y' | 'z' => Box::new(YankCommand { re }),
+                        _ => Box::new(FilterCommand {
+                            re,
+                            invert: c == 'v',
+                        }),
+                    });
                 }
                 'c' => {
                     let text = self.parse_pattern()?;
-                    pipeline.push(Box::new(crate::commands::ChangeCommand {
-                        replacement: unescape(text),
+                    pipeline.push(Box::new(ChangeCommand {
+                        replacement: Rc::from(unescape(text)),
                     }));
                 }
-                'p' => pipeline.push(Box::new(crate::commands::PrintCommand)),
-                '=' => pipeline.push(Box::new(crate::commands::PrintLineCommand)),
-                'N' => pipeline.push(Box::new(crate::commands::NextCommand)),
+                'p' => pipeline.push(Box::new(PrintCommand)),
+                '=' => pipeline.push(Box::new(OffsetsCommand)),
+                'N' => pipeline.push(Box::new(NextCommand)),
                 // Structural tree navigation: `+` widens to the enclosing
                 // bracketed block, `-` descends into the first bracket pair.
-                '+' => pipeline.push(Box::new(crate::commands::ExpandCommand)),
-                '-' => pipeline.push(Box::new(crate::commands::CollapseCommand)),
+                '+' => pipeline.push(Box::new(ExpandCommand)),
+                '-' => pipeline.push(Box::new(CollapseCommand)),
                 '~' => {
                     // Fuzzy selector `~k/pattern/`: keep views within edit
                     // distance k of the literal pattern.
@@ -226,7 +208,7 @@ impl<'a> Parser<'a> {
                     let mut saw_digit = false;
                     while let Some(d) = self.peek() {
                         if let Some(v) = d.to_digit(10) {
-                            k = k * 10 + v as usize;
+                            k = k.saturating_mul(10).saturating_add(v as usize);
                             saw_digit = true;
                             self.pos += d.len_utf8();
                         } else {
@@ -238,7 +220,7 @@ impl<'a> Parser<'a> {
                     }
                     let pattern = self.parse_pattern()?;
                     let matcher = crate::engine::FuzzyMatcher::new(&unescape(pattern), k);
-                    pipeline.push(Box::new(crate::commands::FuzzyCommand { matcher }));
+                    pipeline.push(Box::new(FuzzyCommand { matcher }));
                 }
                 ':' => {
                     // Named modifier `:name:/arg/`. Currently only `:sem:` —
@@ -249,7 +231,7 @@ impl<'a> Parser<'a> {
                             self.skip_whitespace();
                             let concept = self.parse_pattern()?;
                             let matcher = crate::engine::SemanticMatcher::new(concept)?;
-                            pipeline.push(Box::new(crate::commands::SemanticCommand { matcher }));
+                            pipeline.push(Box::new(SemanticCommand { matcher }));
                         }
                         other => {
                             return Err(anyhow!(
@@ -261,50 +243,64 @@ impl<'a> Parser<'a> {
                 }
                 '@' => {
                     // Awk action `@{ program }`: each incoming view is a record.
-                    let src = self.read_awk_program()?;
-                    let program = crate::awk::Program::parse(src)?;
-                    pipeline.push(Box::new(crate::commands::AwkProgramCommand {
+                    self.skip_whitespace();
+                    if self.peek() != Some('{') {
+                        bail!("@ awk action requires a '{{ ... }}' block");
+                    }
+                    self.pos += 1;
+                    // The awk lexer finds the closing brace, so braces inside
+                    // its strings, comments, and regexes need no special case.
+                    let (program, consumed) =
+                        crate::awk::Program::parse_block(&self.input[self.pos..])?;
+                    self.pos += consumed;
+                    let program = Rc::new(program);
+                    let mut state = crate::awk::Interp::new(
+                        Rc::clone(&program),
+                        !self.options.hide_environment,
+                    );
+                    state.set_limits(self.options.step_limit, self.options.interrupt.clone());
+                    for (name, value) in &self.options.variables {
+                        state.assign(name, value)?;
+                    }
+                    pipeline.push(Box::new(AwkProgramCommand {
                         program,
-                        state: std::sync::Mutex::new(crate::awk::Interp::new()),
+                        state: RefCell::new(state),
+                        nested: self.depth > 0,
                     }));
                 }
                 '{' => {
                     self.pos -= 1; // hand the '{' to parse_block
                     let sub = self.parse_block()?;
-                    pipeline.push(Box::new(crate::commands::GroupCommand { pipeline: sub }));
+                    pipeline.push(Box::new(GroupCommand { pipeline: sub }));
                 }
                 '/' => {
                     // Awk-style `/pattern/[flags] { ... }` (or bare `/pattern/` => print).
                     self.pos -= c.len_utf8(); // step back so parse_pattern sees the delimiter
-                    let pattern = self.parse_pattern()?;
-                    let flags = self.parse_flags();
-                    let re = StructuralRegex::compile_with(pattern, flags)?;
+                    let re = self.parse_pattern_with_flags()?;
 
                     self.skip_whitespace();
                     let action = if self.peek() == Some('{') {
                         self.parse_block()?
                     } else {
                         let mut p = Pipeline::new();
-                        p.push(Box::new(crate::commands::PrintCommand));
+                        p.push(Box::new(PrintCommand));
                         p
                     };
-                    pipeline.push(Box::new(crate::commands::AwkCommand {
+                    pipeline.push(Box::new(WhenCommand {
                         re,
                         pipeline: action,
                     }));
                 }
                 'm' => {
-                    let pattern = self.parse_pattern()?;
-                    let flags = self.parse_flags();
-                    let re = StructuralRegex::compile_with(pattern, flags)?;
+                    let re = self.parse_pattern_with_flags()?;
                     self.skip_whitespace();
                     let sub = self.parse_block()?;
-                    pipeline.push(Box::new(crate::commands::MapCommand { re, pipeline: sub }));
+                    pipeline.push(Box::new(MapCommand { re, pipeline: sub }));
                 }
                 't' => {
                     self.skip_whitespace();
                     let sub = self.parse_block()?;
-                    pipeline.push(Box::new(crate::commands::TestCommand { pipeline: sub }));
+                    pipeline.push(Box::new(TestCommand { pipeline: sub }));
                 }
                 's' => {
                     let delimiter = self
@@ -318,17 +314,18 @@ impl<'a> Parser<'a> {
                         return Err(anyhow!("s/// occurrence selector may not be zero"));
                     }
                     let re = StructuralRegex::compile_with(pattern, flags)?;
-                    let template = crate::commands::ReplacementTemplate::compile(replacement, &re);
-                    pipeline.push(Box::new(crate::commands::SubstituteCommand {
+                    let template = ReplacementTemplate::compile(replacement, &re);
+                    pipeline.push(Box::new(SubstituteCommand {
                         re,
-                        template,
+                        template: Rc::new(template),
                         global: flags.global,
                         occurrence: flags.occurrence.unwrap_or(1),
+                        per_line: false,
                     }));
                 }
                 'r' => {
                     let separator = self.parse_pattern()?;
-                    pipeline.push(Box::new(crate::commands::ReduceCommand {
+                    pipeline.push(Box::new(ReduceCommand {
                         separator: unescape(separator),
                     }));
                 }
@@ -341,7 +338,7 @@ impl<'a> Parser<'a> {
 }
 
 /// Expands the small set of C-style escapes that are useful in replacement
-/// and separator text (`\n`, `\t`, `\r`, `\0`, `\\`, and `\<delim>`). Unknown
+/// and separator text (`\n`, `\t`, `\r`, `\0`, `\xNN`, `\\`, and `\<delim>`). Unknown
 /// escapes keep the following character verbatim.
 fn unescape(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
@@ -355,6 +352,11 @@ fn unescape(s: &str) -> Vec<u8> {
                 b't' => out.push(b'\t'),
                 b'r' => out.push(b'\r'),
                 b'0' => out.push(0),
+                b'x' if hex(bytes.get(i + 2)).zip(hex(bytes.get(i + 3))).is_some() => {
+                    let digits = hex(bytes.get(i + 2)).zip(hex(bytes.get(i + 3)));
+                    out.extend(digits.map(|(high, low)| high << 4 | low));
+                    i += 2;
+                }
                 other => out.push(other),
             }
             i += 2;
@@ -366,96 +368,98 @@ fn unescape(s: &str) -> Vec<u8> {
     out
 }
 
-pub fn parse(program: &str) -> Result<Pipeline> {
-    let mut parser = Parser::new(program);
-    let pipeline = parser.parse_pipeline()?;
-    // Reject trailing garbage such as an unmatched closing brace.
-    parser.skip_whitespace();
-    if parser.pos < parser.input.len() {
-        return Err(anyhow!(
-            "Unexpected '{}' at end of program",
-            &parser.input[parser.pos..]
-        ));
+fn hex(digit: Option<&u8>) -> Option<u8> {
+    (*digit? as char).to_digit(16).map(|d| d as u8)
+}
+
+/// Parse `program` into an optimized pipeline.
+pub fn parse(program: &str, options: &Options) -> Result<Pipeline> {
+    parse_unoptimized(program, options).map(optimize)
+}
+
+/// Parse without fusing commands. The optimizer must never change output, and
+/// the test suites compare against this to prove it.
+pub fn parse_unoptimized(program: &str, options: &Options) -> Result<Pipeline> {
+    let mut parser = Parser {
+        input: program,
+        pos: 0,
+        depth: 0,
+        options,
+    };
+    // A program that begins with `/` is a line predicate.
+    parser.skip_separators();
+    let line_predicate = parser.peek() == Some('/');
+
+    let mut pipeline = parser.parse_pipeline()?;
+    if parser.pos < program.len() {
+        bail!("Unexpected '{}' at end of program", &program[parser.pos..]);
+    }
+    if line_predicate {
+        let re = StructuralRegex::compile_with(r".*\n?", Flags::default())?;
+        pipeline.commands.insert(0, Box::new(ExtractCommand { re }));
     }
     Ok(pipeline)
 }
 
-/// Peephole optimizer: fuse an adjacent line splitter and containment filter —
-/// `x/.*\n/ g/lit/` or `x/.*\n/ v/lit/` — into one search-then-extend
-/// [`LineFilterCommand`](crate::commands::LineFilterCommand). This is the
-/// grep-beating fast path: instead of materializing one view per line and
-/// filtering it, the filter literal is located with NEON and each hit is
-/// extended to its line.
+/// Fuse adjacent commands into whole-buffer searches.
 ///
-/// It only fires when the filter compiled to a newline-free NEON literal, so the
-/// rewrite is always behaviour-preserving (`require_newline` is carried over
-/// from the splitter so trailing-line handling is identical). Runs on the
-/// top-level pipeline only; nested blocks are left as written.
-pub fn optimize(pipeline: Pipeline) -> Pipeline {
-    let infos: Vec<FusionInfo> = pipeline.commands.iter().map(|c| c.fusion_info()).collect();
-    let mut slots: Vec<Option<Box<dyn Command>>> =
-        pipeline.commands.into_iter().map(Some).collect();
-    let mut out: Vec<Box<dyn Command>> = Vec::with_capacity(slots.len());
+/// A line splitter followed by something that looks at one line at a time does
+/// per-line work even when almost no line matters. When the pattern cannot
+/// match across, or tell apart, a line boundary
+/// ([`StructuralRegex::is_line_bound`]) searching the whole buffer gives the
+/// same answer:
+///
+/// - `x/.*\n/ g/re/` and `v/re/` become one [`LineFilterCommand`];
+/// - a final `/re/` becomes the same filter followed by `p`;
+/// - a final `x/.*\n?/ { s/re/.../ }` becomes one line-aware `s`.
+///
+/// Only the top level is rewritten; blocks run as written.
+fn optimize(pipeline: Pipeline) -> Pipeline {
+    let mut out: Vec<Box<dyn Command>> = Vec::with_capacity(pipeline.commands.len());
+    let mut rest = pipeline.commands.into_iter().peekable();
 
-    let mut i = 0;
-    while i < infos.len() {
-        if let FusionInfo::LineSplit { require_newline } = &infos[i] {
-            let require_newline = *require_newline;
-            match infos.get(i + 1) {
-                // `x/.*\n/ g|v/lit/` → one LineFilterCommand replacing both. Safe
-                // for any position: a line filter selects, exactly like `g`/`v`.
-                Some(FusionInfo::LineFilter { re, invert }) if line_safe_literal(re) => {
-                    out.push(Box::new(crate::commands::LineFilterCommand {
-                        matcher: re.as_literal().unwrap(),
-                        invert: *invert,
-                        require_newline,
-                    }));
-                    i += 2;
-                    continue;
-                }
-                // `x/.*\n/ g/lit/i` (case-insensitive literal → meta engine, so no
-                // NEON matcher): still a newline-free literal, so run one whole-
-                // buffer search and extend to lines instead of matching per line.
-                // Non-invert only; `v/lit/i` stays on the per-line path.
-                Some(FusionInfo::LineFilter { re, invert })
-                    if !*invert && re.as_literal().is_none() && re.is_plain_literal() =>
-                {
-                    out.push(Box::new(crate::commands::RegexLineFilterCommand {
-                        re: re.clone(),
-                        require_newline,
-                    }));
-                    i += 2;
-                    continue;
-                }
-                // `/lit/ { p }` (or bare `/lit/`) → LineFilterCommand + Print, but
-                // only when the awk binder is the *last* command: it passes every
-                // view through, so fusing it to a selector is only equivalent when
-                // nothing downstream consumes that pass-through stream.
-                Some(FusionInfo::AwkPrint { re })
-                    if i + 1 == infos.len() - 1 && line_safe_literal(re) =>
-                {
-                    out.push(Box::new(crate::commands::LineFilterCommand {
-                        matcher: re.as_literal().unwrap(),
-                        invert: false,
-                        require_newline,
-                    }));
-                    out.push(Box::new(crate::commands::PrintCommand));
-                    i += 2;
-                    continue;
-                }
-                _ => {}
+    while let Some(command) = rest.next() {
+        let Shape::Lines { require_newline } = command.shape() else {
+            out.push(command);
+            continue;
+        };
+        let fused: Option<Vec<Box<dyn Command>>> = match rest.peek().map(|next| next.shape()) {
+            Some(Shape::Filter { re, invert }) if re.is_line_bound() => {
+                Some(vec![Box::new(LineFilterCommand {
+                    re: re.clone(),
+                    invert,
+                    require_newline,
+                })])
             }
+            // The next two pass every line through, or none of them usefully,
+            // so they are equivalent only when nothing consumes their output.
+            Some(Shape::PrintMatching(re)) if re.is_line_bound() => Some(vec![
+                Box::new(LineFilterCommand {
+                    re: re.clone(),
+                    invert: false,
+                    require_newline,
+                }),
+                Box::new(PrintCommand),
+            ]),
+            Some(Shape::SubstituteBlock(s)) if s.re.is_line_bound() && !require_newline => {
+                Some(vec![Box::new(SubstituteCommand {
+                    per_line: true,
+                    ..s.clone()
+                })])
+            }
+            _ => None,
+        };
+        let needs_last = matches!(
+            rest.peek().map(|next| next.shape()),
+            Some(Shape::PrintMatching(_) | Shape::SubstituteBlock(_))
+        );
+        match fused {
+            Some(fused) if !needs_last || rest.len() == 1 => {
+                rest.next();
+                out.extend(fused);
+            }
+            _ => out.push(command),
         }
-        out.push(slots[i].take().expect("each slot consumed at most once"));
-        i += 1;
     }
-
     Pipeline { commands: out }
-}
-
-/// A filter is fusible only when it compiled to a NEON literal whose needle is
-/// itself newline-free, so search-then-extend cannot stray across a line.
-fn line_safe_literal(re: &StructuralRegex) -> bool {
-    re.as_literal()
-        .is_some_and(|m| !m.as_bytes().contains(&b'\n'))
 }

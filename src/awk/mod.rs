@@ -7,68 +7,36 @@
 //! se 'x/.*\n?/ @{ sum += $1 END { print sum } }' nums.txt
 //! ```
 //!
-//! Supported: `$0..$NF`, `NR`, `NF`, `FS`/`OFS`/`ORS`/`SUBSEP`; arithmetic,
-//! comparison, `&&`/`||`/`!`, ternary, assignment (incl. `+= -= *= /= %= ^=`),
-//! `++`/`--`, string concatenation; `if/else`, `while`, `for(;;)`,
-//! `for(k in a)`, `delete`, `break`/`continue`/`next`; `print`/`printf`;
-//! associative arrays; and builtins `sin cos atan2 exp log sqrt int rand srand
-//! length substr index split sprintf tolower toupper`. `BEGIN { … }` and
-//! `END { … }` blocks run before the first and after the last record.
-//!
-//! Regex literals, `~`/`!~`, `getline`, output redirection, and user-defined
-//! functions are not implemented. Matching belongs in the surrounding
-//! structural pipeline.
+//! This is the POSIX awk language minus the parts that do I/O of their own:
+//! `getline`, output redirection, pipes, and `system`. The user-facing
+//! description, including where it departs from POSIX, is `docs/awk.md`.
 
 mod ast;
 mod interp;
 mod lexer;
 mod parser;
 mod printf;
+mod regex;
+mod text;
 mod value;
 
 pub use ast::Program;
 pub use interp::Interp;
 
-use anyhow::Result;
-use std::io::Write;
-
 impl Program {
-    /// Parse awk source (the text inside `@{ … }`).
-    pub fn parse(src: &str) -> Result<Program> {
-        parser::parse_program(src)
-    }
-
-    /// Run the `BEGIN` block(s) once, before any record.
-    pub fn run_begin(&self, ip: &mut Interp, out: &mut dyn Write) -> Result<()> {
-        ip.run(&self.begin, out)
-    }
-
-    /// Load `record` as the current record and run the per-record body.
-    pub fn run_record(&self, ip: &mut Interp, record: &[u8], out: &mut dyn Write) -> Result<()> {
-        ip.set_record(record);
-        ip.run(&self.main, out)
-    }
-
-    /// Run the `END` block(s) once, after the last record.
-    pub fn run_end(&self, ip: &mut Interp, out: &mut dyn Write) -> Result<()> {
-        ip.run(&self.end, out)
+    /// Parse awk source up to the `}` closing the action; `src` starts just
+    /// after the opening brace. Also returns the length consumed.
+    pub fn parse_block(src: &str) -> anyhow::Result<(Program, usize)> {
+        parser::parse_block(src)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Interp, Program};
-
-    /// Run `src` over whitespace-separated `records`, returning captured stdout.
+    /// Run `src` over one record per line, returning what it prints.
     fn run(src: &str, records: &[&str]) -> String {
-        let prog = Program::parse(src).expect("parse");
-        let mut ip = Interp::new();
-        let mut out: Vec<u8> = Vec::new();
-        prog.run_begin(&mut ip, &mut out).unwrap();
-        for r in records {
-            prog.run_record(&mut ip, r.as_bytes(), &mut out).unwrap();
-        }
-        prog.run_end(&mut ip, &mut out).unwrap();
+        let program = format!(r"x/.*\n?/ @{{ {src} }}");
+        let out = crate::run(&program, records.join("\n").as_bytes()).expect("run");
         String::from_utf8(out).unwrap()
     }
 

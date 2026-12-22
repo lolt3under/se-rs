@@ -1,0 +1,43 @@
+[package]
+name = "se-rs-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+se-rs = { path = ".." }
+
+# Not part of the published crate, and only builds with nightly.
+[workspace]
+
+[[bin]]
+name = "program"
+path = "fuzz_targets/program.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "awk"
+path = "fuzz_targets/awk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "generated"
+path = "fuzz_targets/generated.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "substitute"
+path = "fuzz_targets/substitute.rs"
+test = false
+doc = false
+bench = false

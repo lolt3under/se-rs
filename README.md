@@ -14,10 +14,10 @@ select a shape, narrow or widen it, then print or change it. A line is just one
 possible shape. The same pipeline can work on words, quoted strings, balanced
 blocks, matches spanning several lines, or an entire mapped file.
 
-This is pre-1.0 software. The core editor and its tests are usable, but the
-language may still change. `se` is also not a flag-compatible replacement for
-grep, ripgrep, sed, or awk. It covers many of the jobs people give those tools
-with a smaller set of composable commands.
+`se` is not a flag-compatible replacement for grep, ripgrep, sed, or awk. It
+covers many of the jobs people give those tools with a smaller set of composable
+commands. The language and command line are stable since 1.0 and follow Semantic
+Versioning.
 
 ## Quick look
 
@@ -46,11 +46,32 @@ $ printf 'tea 12\ncoffee 18\nwater 3\n' |
 33
 ```
 
+Search a project, respecting `.gitignore`, then preview and make a change:
+
+```sh
+se -r '/unsafe/' src
+se -r --diff 's/old_name/new_name/g' src
+se -r -i 's/old_name/new_name/g' src
+```
+
+## For AI agents
+
+`se --mcp` is a local [Model Context Protocol](https://modelcontextprotocol.io)
+server. It gives any MCP client fast tools to search, query, and edit the files
+in a directory, with diffs, dry runs, and an edit-count guard:
+
+```sh
+claude mcp add se -- se --mcp
+```
+
+See [Using se from AI agents](docs/mcp.md) for other clients, the tools, and the
+safety rules.
+
 ## Install
 
 Rust 1.85 or newer is required.
 
-Published releases can be installed from crates.io:
+From crates.io:
 
 ```sh
 cargo install se-rs
@@ -63,7 +84,7 @@ On systems with Homebrew:
 brew install lolt3under/tap/se
 ```
 
-Until the first tagged release appears, build from a checkout:
+From a checkout:
 
 ```sh
 git clone https://github.com/lolt3under/se-rs.git
@@ -84,7 +105,9 @@ only on macOS.
 se [OPTIONS] PROGRAM [FILE...]
 ```
 
-With no file, `se` reads standard input. Files are processed in argument order.
+With no file, or for a file named `-`, `se` reads standard input. Files are
+processed in argument order. One that cannot be read is reported and skipped, and
+the exit status is 2.
 A program that starts with `/pattern/` receives one line view at a time.
 Otherwise the first view is the complete input.
 
@@ -92,8 +115,17 @@ Otherwise the first view is the complete input.
 |---|---|
 | `-i` | Rewrite each file atomically. Standard input is not allowed. |
 | `-i=.bak` | Copy each original to `FILE.bak`, then rewrite it atomically. |
+| `-r` | Walk directories. Honors `.gitignore`; skips hidden and binary files. Implies `-H`. |
+| `-g GLOB` | With `-r`, visit only matching files; `!GLOB` excludes. |
+| `--hidden`, `--no-ignore` | With `-r`, include hidden or ignored files. |
+| `-H` | Prefix what `p` and `=` print with `FILE:LINE:`. |
+| `--diff` | Print edits as a unified diff and change nothing. |
+| `--mcp [DIR...]` | Serve AI agents. `--read-only` leaves out the editing tools. |
 | `-n` | Accepted for sed compatibility. `se` never prints implicitly. |
 | `-E` | Accepted for compatibility. Extended syntax is already the default. |
+| `-f FILE` | Read the program from `FILE`. |
+| `-v NAME=VALUE` | Set an awk variable before `BEGIN`. |
+| `--exit-status` | Exit 1 if nothing was printed or edited, like grep. |
 | `-w` | Re-run when a file changes. macOS only. |
 | `--print-man` | Write the bundled `se(1)` source to standard output. |
 | `--install-man[=DIR]` | Install `se(1)` for the current user or under `DIR`. |
@@ -102,7 +134,7 @@ Otherwise the first view is the complete input.
 The shortest useful command is `/pattern/`, which prints matching lines. The
 full language has selectors (`x`, `y`, `g`, `v`), mutations (`s`, `c`), actions
 (`p`, `=`), blocks, reducers, tree navigation, fuzzy matching, concept matching,
-and an awk action introduced by `@{ ... }`.
+and a POSIX awk action introduced by `@{ ... }`.
 
 ## Why views matter
 
@@ -138,6 +170,8 @@ GitHub Wiki.
   ripgrep, and sed tasks and calls out jobs that `se` does not yet cover.
 - [Awk action guide](docs/awk.md) documents records, fields, variables,
   expressions, arrays, control flow, builtins, formatting, and worked reports.
+- [Using se from AI agents](docs/mcp.md) covers the MCP server, its tools, and
+  its limits.
 - [Compatibility notes](docs/compatibility.md) record the executable parity
   corpus and every known mismatch.
 - [Performance notes](docs/performance.md) give the benchmark rig, commands,
