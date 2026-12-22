@@ -37,9 +37,6 @@ brew install lolt3under/tap/se
 
 The Homebrew formula installs `se(1)` automatically.
 
-These commands become available when the first tagged release has been
-published. Use a source checkout before then.
-
 ## Build from a checkout
 
 ```sh
@@ -88,7 +85,10 @@ se [OPTIONS] PROGRAM [FILE...]
 
 `PROGRAM` is one shell argument containing the structural pipeline. With no
 `FILE`, input comes from standard input. With one or more files, `se` processes
-them in the order given.
+them in the order given. A file named `-` is standard input.
+
+A longer program reads better from a file, which also avoids shell quoting:
+`se -f report.se access.log`.
 
 A program beginning with `/` is a line predicate. `se '/error/' system.log`
 prints lines containing `error`. Programs beginning with other commands start
@@ -153,28 +153,35 @@ cat input.txt | se '/needle/'
 Prefer redirection over `cat` for a single file. A pipeline is useful when an
 earlier command produces the input.
 
-Several path arguments are processed sequentially:
+Several path arguments are processed in the order given:
 
 ```sh
 se '/needle/' first.log second.log third.log
 ```
 
-Unlike grep, `se` does not prefix output with file names. It also does not walk
-directories. Let the shell or `find` choose files:
+Add `-H` to prefix each printed view with its file and line. Several files are
+otherwise printed without names.
+
+## Directories
+
+`-r` walks directories, or the current one if none is named, and implies `-H`:
 
 ```sh
-find logs -type f -name '*.log' -exec se '/panic/' {} +
+se -r '/panic/'
+se -r -g '*.log' -g '!debug*' '/panic/' logs
 ```
 
-File names containing newlines are safe in the `find -exec ... {} +` form.
-Avoid `$(find ...)`, which asks the shell to split path names.
+The walk honors `.gitignore` and `.ignore` files, skips hidden files and files
+that look binary, does not follow symbolic links, and never enters `.git`.
+`--no-ignore` and `--hidden` lift the first two rules. Files are visited in
+sorted order.
 
 ## Safe in-place editing
 
-First run the transformation without `-i` and inspect stdout:
+First look at what would change:
 
 ```sh
-se 's/old.example/new.example/g' service.conf
+se --diff 's/old.example/new.example/g' service.conf
 ```
 
 Then keep a backup for the first real edit:
@@ -189,22 +196,31 @@ would make the next argument ambiguous with `PROGRAM`.
 
 The rewrite uses a sibling temporary file followed by rename. A crash cannot
 leave a half-written destination, but atomic rename is not a substitute for a
-backup, version control, or a filesystem snapshot. Hard links, extended
-attributes, ACLs, and platform-specific metadata need special care; test the
-behavior required by your environment before bulk edits.
+backup, version control, or a filesystem snapshot. Mode, extended attributes,
+and ACLs are kept, and the owner too when `se` may set it. Other hard links to
+the file keep the old contents.
 
-Never combine an unreviewed program with `-i` over a broad path set. Generate
-the candidate file list, inspect it, run without `-i`, and only then edit.
+`se` compares the file with what it read just before the rename. If another
+program changed it in between, the edit is reported as failed and that change is
+kept. A write in the instant between the check and the rename can still be lost,
+so do not edit files that are being written to, such as active logs.
+
+`-r -i` needs an explicit directory. Run it with `--diff` first.
 
 ## Exit status and diagnostics
 
 `se` returns zero after successful parsing, input, execution, and output. It
-returns nonzero for an invalid regular expression, malformed program, missing
-file, disallowed `-i` on standard input, or an awk runtime error.
+returns 2 for an invalid regular expression, malformed program, unreadable file,
+failed write, disallowed `-i` on standard input, or an awk runtime error. An
+unreadable file does not stop the ones after it.
 
 A successful search with no matching view still returns zero. This differs from
-grep, where "no selected lines" is status 1. Do not use `se '/x/' file` directly
-as a shell condition when you need grep's three-state status contract.
+grep, where "no selected lines" is status 1. Add `--exit-status` to get grep's
+three states in a shell condition:
+
+```sh
+if se --exit-status '/error/' build.log; then echo 'build failed'; fi
+```
 
 Diagnostics go to standard error. Selected text and transformed documents go
 to standard output.

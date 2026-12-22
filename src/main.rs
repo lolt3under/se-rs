@@ -1,295 +1,342 @@
-mod awk;
 mod cli;
-mod commands;
-mod core;
-mod engine;
-mod parser;
-mod platform;
 
-use crate::core::MmapSource;
-use crate::core::{ByteView, ExecutionContext, Mutation};
-use clap::Parser as ClapParser;
-use std::io::{self, Write};
+use anyhow::{Context, Result, anyhow, bail};
+use clap::Parser as _;
+use se_rs::files::{self, Edits, Failure, Target, Walk};
+use se_rs::{MmapSource, Options, Outcome, Session, WatchEvent};
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::process::ExitCode;
 
 const MAN_PAGE: &[u8] = include_bytes!("../man/se.1");
 
-fn main() -> anyhow::Result<()> {
-    let args = cli::Cli::parse();
+/// Usage and runtime errors, as in grep: 1 is reserved for "nothing selected".
+const FAILURE: u8 = 2;
 
+fn main() -> ExitCode {
+    restore_sigpipe();
+    let args = cli::Cli::parse();
+    match run(args) {
+        Ok(status) => ExitCode::from(status),
+        Err(error) => {
+            report(&error);
+            ExitCode::from(FAILURE)
+        }
+    }
+}
+
+fn report(error: &anyhow::Error) {
+    // `eprintln!` panics when stderr is closed; there is nobody left to tell.
+    let _ = writeln!(std::io::stderr(), "se: {error:#}");
+}
+
+/// Rust starts with SIGPIPE ignored. Restore the default so that
+/// `se ... | head` ends when `head` does, like every other filter.
+fn restore_sigpipe() {
+    #[cfg(unix)]
+    // SAFETY: called before any other thread exists; SIG_DFL is always valid.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+/// Large inputs are mapped. If another process truncates one, touching the
+/// missing part raises SIGBUS; say so instead of dying with "Bus error".
+#[cfg(unix)]
+fn report_truncated_input() {
+    extern "C" fn handler(_: libc::c_int) {
+        const MESSAGE: &[u8] = b"se: an input file was truncated while it was being read\n";
+        // SAFETY: write and _exit are async-signal-safe.
+        unsafe {
+            libc::write(libc::STDERR_FILENO, MESSAGE.as_ptr().cast(), MESSAGE.len());
+            libc::_exit(FAILURE.into());
+        }
+    }
+    // SAFETY: a zeroed sigaction is valid, and the handler only makes
+    // async-signal-safe calls. Without SA_ONSTACK a stack overflow, which macOS
+    // also reports as SIGBUS, cannot reach the handler and be misreported.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = handler as *const () as usize;
+        libc::sigaction(libc::SIGBUS, &action, std::ptr::null_mut());
+    }
+}
+
+fn run(mut args: cli::Cli) -> Result<u8> {
     if args.print_man {
-        io::stdout().write_all(MAN_PAGE)?;
-        return Ok(());
+        let mut out = stdout()?;
+        out.write_all(MAN_PAGE).context("cannot write output")?;
+        return Ok(0);
     }
     if let Some(directory) = args.install_man.as_ref() {
         install_man_page(directory.as_deref())?;
-        return Ok(());
+        return Ok(0);
     }
 
-    let program = args
-        .program
-        .as_deref()
-        .expect("clap requires PROGRAM unless a manual option is present");
+    if args.mcp {
+        se_rs::mcp::serve(&args.operands, args.read_only)?;
+        return Ok(0);
+    }
+    #[cfg(unix)]
+    report_truncated_input();
 
-    let mut base_pipeline = parser::parse(program)?;
+    let program = match &args.program_file {
+        Some(path) => String::from_utf8(MmapSource::open(path)?.as_slice().to_vec())
+            .with_context(|| format!("'{}' is not UTF-8", path.display()))?,
+        None => args
+            .operands
+            .remove(0)
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow!("the program is not UTF-8"))?,
+    };
+    let options = Options {
+        variables: args.variables,
+        ..Options::default()
+    };
 
-    // Implicit Awk line-splitting: a program beginning with `/` operates one
-    // line at a time, so prepend a line extractor that feeds the predicates.
-    if program.trim_start().starts_with('/') {
-        let mut awk_pipeline = crate::core::Pipeline::new();
-        let re = crate::engine::StructuralRegex::compile(r".*\n?")?;
-        awk_pipeline.push(Box::new(crate::commands::ExtractCommand { re }));
-        for cmd in base_pipeline.commands {
-            awk_pipeline.push(cmd);
+    if args.watch {
+        let [path] = args.operands.as_slice() else {
+            bail!("-w needs exactly one file");
+        };
+        if is_stdin(path) {
+            bail!("-w cannot watch standard input");
         }
-        base_pipeline = awk_pipeline;
+        return watch(&program, &options, path);
     }
-
-    // Fuse the grep idiom (`x/.*\n/ g/lit/`) into a single search-then-extend
-    // pass before execution. Behaviour-preserving; see `parser::optimize`.
-    let base_pipeline = parser::optimize(base_pipeline);
-
-    let pipeline = Arc::new(base_pipeline);
-    let backup_ext = args.i.clone().flatten();
-    let in_place = args.i.is_some();
-
-    if args.files.is_empty() {
-        if in_place {
-            return Err(anyhow::anyhow!(
-                "in-place edit (-i) requires at least one file"
-            ));
+    if let Some(suffix) = &args.in_place {
+        if args.operands.is_empty() || args.operands.iter().any(|p| is_stdin(p)) {
+            bail!(
+                "in-place edit (-i) requires at least one file{}",
+                if args.recursive { " or directory" } else { "" }
+            );
         }
-        let source = MmapSource::from_stdin()?;
-        let stdout = io::stdout();
-        let mut out = io::BufWriter::new(stdout.lock());
-        run_pipeline(&pipeline, &source, &mut out)?;
-        out.flush()?;
-        return Ok(());
-    }
-
-    // Process files sequentially so stdout stays deterministic.
-    for file_path in &args.files {
-        if args.watch {
-            watch_file(&pipeline, file_path)?;
-        } else if in_place {
-            run_in_place(&pipeline, file_path, backup_ext.as_deref())?;
-        } else {
-            let source = MmapSource::open(file_path)?;
-            let stdout = io::stdout();
-            let mut out = io::BufWriter::new(stdout.lock());
-            run_pipeline(&pipeline, &source, &mut out)?;
-            out.flush()?;
+        if suffix.contains('/') {
+            bail!("the -i backup suffix may not contain '/'");
         }
     }
 
+    let options = Options {
+        locations: args.locations || args.recursive,
+        ..options
+    };
+    let edits = match args.in_place {
+        Some(suffix) => Edits::Write { suffix },
+        None if args.diff => Edits::Diff,
+        None => Edits::Print,
+    };
+    let mut failed = false;
+    let mut skip = |error: anyhow::Error| {
+        report(&error);
+        failed = true;
+    };
+    let mut targets = Vec::new();
+    if args.recursive {
+        let walk = Walk {
+            globs: args.glob,
+            hidden: args.hidden,
+            no_ignore: args.no_ignore,
+        };
+        if args.operands.is_empty() {
+            args.operands.push(PathBuf::from("."));
+        }
+        for path in &args.operands {
+            targets.extend(walk.files(path, &mut skip)?);
+        }
+    } else {
+        targets.extend(args.operands.into_iter().map(|path| Target {
+            path,
+            discovered: false,
+        }));
+    }
+
+    let exit_status = args.exit_status;
+    let use_stdin = targets.is_empty() && !args.recursive;
+    let outcome = se_rs::with_stack(|| -> Result<Outcome> {
+        let mut session = Session::new(&program, &options, Box::new(stdout()?))?;
+        session.begin()?;
+        if use_stdin {
+            if session.wants_input() {
+                run_stdin(&mut session, &edits).map_err(Failure::into_error)?;
+            }
+            return session.finish();
+        }
+        // Workers hold each file's output in memory, which a walk of source
+        // files can afford but a few huge logs on the command line cannot.
+        let holds_output = !args.recursive && edits == Edits::Print;
+        let parallel = targets.len() > 1
+            && !holds_output
+            && !session.is_stateful()
+            && !targets.iter().any(|t| is_stdin(&t.path))
+            && !(matches!(edits, Edits::Write { .. }) && has_duplicates(&targets));
+        if parallel {
+            let selected = run_parallel(&program, &options, &targets, &edits, &mut skip)?;
+            let mut outcome = session.finish()?;
+            outcome.selected |= selected;
+            return Ok(outcome);
+        }
+        for target in &targets {
+            if !session.wants_input() {
+                break;
+            }
+            let result = if is_stdin(&target.path) {
+                run_stdin(&mut session, &edits)
+            } else {
+                files::process(&mut session, target, &edits)
+            };
+            match result {
+                Ok(()) => {}
+                // As in grep, sed, and awk: report it and go on.
+                Err(Failure::File(error)) => {
+                    session.flush()?; // keep the diagnostic after earlier output
+                    skip(error);
+                }
+                Err(Failure::Program(error)) => return Err(error),
+            }
+        }
+        session.finish()
+    })?;
+    Ok(match outcome.exit_status {
+        _ if failed => FAILURE,
+        Some(status) => status as u8,
+        None if exit_status && !outcome.selected => 1,
+        None => 0,
+    })
+}
+
+/// Whether two targets are the same file, which two threads must not edit.
+fn has_duplicates(targets: &[Target]) -> bool {
+    let mut seen = HashSet::new();
+    targets
+        .iter()
+        .filter_map(|t| t.path.canonicalize().ok())
+        .any(|path| !seen.insert(path))
+}
+
+fn run_stdin(session: &mut Session, edits: &Edits) -> Result<(), Failure> {
+    let source = MmapSource::from_stdin().map_err(Failure::File)?;
+    match edits {
+        Edits::Diff => session.diff(source.as_slice(), b"stdin")?,
+        _ => session.transform(source.as_slice(), b"")?,
+    }
     Ok(())
 }
 
-fn default_man_dir() -> anyhow::Result<PathBuf> {
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(data_home).join("man/man1"));
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(home).join(".local/share/man/man1"));
-    }
-    Err(anyhow::anyhow!(
-        "cannot choose a manual directory: set XDG_DATA_HOME, HOME, or pass --install-man=DIR"
-    ))
+/// Returns whether anything was printed or edited.
+fn run_parallel(
+    program: &str,
+    options: &Options,
+    targets: &[Target],
+    edits: &Edits,
+    skip: &mut (dyn FnMut(anyhow::Error) + Send),
+) -> Result<bool> {
+    let mut out = std::io::BufWriter::with_capacity(1 << 16, stdout()?);
+    let mut selected = false;
+    let mut result = Ok(());
+    let work = |session: &mut Session, target: &Target| files::process(session, target, edits);
+    files::process_parallel(program, options, targets, work, |file| {
+        selected |= file.selected;
+        result = out.write_all(&file.output).context("cannot write output");
+        match file.result {
+            Err(Failure::File(error)) if result.is_ok() => {
+                result = out.flush().context("cannot write output");
+                skip(error);
+            }
+            Err(Failure::Program(error)) if result.is_ok() => result = Err(error),
+            _ => {}
+        }
+        result.is_ok()
+    })?;
+    result?;
+    out.flush().context("cannot write output")?;
+    Ok(selected)
 }
 
-fn install_man_page(directory: Option<&Path>) -> anyhow::Result<()> {
+fn is_stdin(path: &Path) -> bool {
+    path.as_os_str() == OsStr::new("-")
+}
+
+/// Standard output without the line buffering of `std::io::Stdout`; the session
+/// does its own buffering.
+fn stdout() -> Result<File> {
+    #[cfg(unix)]
+    let stdout = {
+        use std::os::fd::AsFd;
+        std::io::stdout().as_fd().try_clone_to_owned()
+    };
+    #[cfg(windows)]
+    let stdout = {
+        use std::os::windows::io::AsHandle;
+        std::io::stdout().as_handle().try_clone_to_owned()
+    };
+    Ok(File::from(stdout.context("cannot open standard output")?))
+}
+
+fn default_man_dir() -> Result<PathBuf> {
+    let from_env = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    if let Some(data_home) = from_env("XDG_DATA_HOME") {
+        return Ok(PathBuf::from(data_home).join("man/man1"));
+    }
+    if let Some(home) = from_env("HOME") {
+        return Ok(PathBuf::from(home).join(".local/share/man/man1"));
+    }
+    bail!("cannot choose a manual directory: set XDG_DATA_HOME, HOME, or pass --install-man=DIR")
+}
+
+fn install_man_page(directory: Option<&Path>) -> Result<()> {
     let directory = match directory {
         Some(path) => path.to_path_buf(),
         None => default_man_dir()?,
     };
-    std::fs::create_dir_all(&directory).map_err(|error| {
-        anyhow::anyhow!(
-            "failed creating manual directory '{}': {}",
-            directory.display(),
-            error
-        )
-    })?;
-
     let destination = directory.join("se.1");
-    let mut temporary = tempfile::NamedTempFile::new_in(&directory).map_err(|error| {
-        anyhow::anyhow!(
-            "failed creating temporary manual in '{}': {}",
-            directory.display(),
-            error
-        )
-    })?;
-    temporary.write_all(MAN_PAGE)?;
-    temporary.as_file().sync_all()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        temporary
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o644))?;
-    }
-    temporary.persist(&destination).map_err(|error| {
-        anyhow::anyhow!(
-            "failed installing manual '{}': {}",
-            destination.display(),
-            error
-        )
-    })?;
-    println!("{}", destination.display());
-    Ok(())
-}
-
-/// Drive the pipeline over `source`, then write the result to `out`: either the
-/// original bytes with out-of-band mutations stitched in, or nothing when the
-/// program only produced `p`/`=` side effects.
-fn run_pipeline<W: Write>(
-    pipeline: &crate::core::Pipeline,
-    source: &MmapSource,
-    out: &mut W,
-) -> anyhow::Result<()> {
-    let mutations = drive(pipeline, source)?;
-    if mutations.is_empty() {
-        // Rewrite-mode pipelines (containing s///, c//, r//) emit the document
-        // verbatim even when nothing matched, so they behave as stream filters.
-        if pipeline.has_mutator() {
-            out.write_all(source.as_slice())?;
-        }
-    } else {
-        stitch(source.as_slice(), mutations, out)?;
-    }
-    Ok(())
-}
-
-/// In-place edit: apply the pipeline and atomically rewrite the file. A file
-/// with no mutations is left untouched. With `backup_ext`, the original is
-/// copied to `<path><ext>` first.
-fn run_in_place(
-    pipeline: &crate::core::Pipeline,
-    path: &str,
-    backup_ext: Option<&str>,
-) -> anyhow::Result<()> {
-    let source = MmapSource::open(path)?;
-    let mutations = drive(pipeline, &source)?;
-    if mutations.is_empty() {
-        return Ok(()); // no edits — leave the file untouched
-    }
-
-    let mut buf = Vec::with_capacity(source.len());
-    stitch(source.as_slice(), mutations, &mut buf)?;
-
-    if let Some(ext) = backup_ext.filter(|e| !e.is_empty()) {
-        std::fs::copy(path, format!("{path}{ext}"))
-            .map_err(|e| anyhow::anyhow!("failed writing backup for '{}': {}", path, e))?;
-    }
-
-    atomic_write(path, &buf)?;
-    Ok(())
-}
-
-/// Execute the pipeline (firing side effects) and return its recorded mutations.
-/// A runtime error raised by a command (e.g. an awk interpreter fault) is
-/// surfaced here so the process exits non-zero instead of silently continuing.
-fn drive(pipeline: &crate::core::Pipeline, source: &MmapSource) -> anyhow::Result<Vec<Mutation>> {
-    let ctx = ExecutionContext::new(source.as_slice().as_ptr(), source.as_slice().len());
-    let initial_view = ByteView::new(source.as_slice());
-    // Exhaust the lazy iterator so every side effect (print, mutation) fires.
-    let _ = pipeline.execute(initial_view, &ctx).count();
-    if let Some(err) = ctx.error.lock().unwrap().take() {
-        return Err(err);
-    }
-    Ok(std::mem::take(&mut *ctx.mutations.lock().unwrap()))
-}
-
-/// Write `original` to `out`, replacing each non-overlapping mutated span with
-/// its replacement bytes (mutations sorted by start; later overlaps dropped).
-/// Returns `true` if anything was written (i.e. there were mutations).
-fn stitch<W: Write>(
-    original: &[u8],
-    mut mutations: Vec<Mutation>,
-    out: &mut W,
-) -> io::Result<bool> {
-    if mutations.is_empty() {
-        return Ok(false);
-    }
-    // A single top-level s///g already yields matches left-to-right, so skip the
-    // O(n log n) sort when the mutations are already ordered.
-    if !mutations.is_sorted_by_key(|m| m.start) {
-        mutations.sort_by_key(|m| m.start);
-    }
-
-    let mut cursor = 0;
-    for m in mutations {
-        if m.start < cursor {
-            continue; // skip overlapping / out-of-order mutation
-        }
-        out.write_all(&original[cursor..m.start])?;
-        out.write_all(&m.replacement)?;
-        cursor = m.end;
-    }
-    if cursor < original.len() {
-        out.write_all(&original[cursor..])?;
-    }
-    Ok(true)
-}
-
-/// Atomically replace `path`'s contents with `bytes` via a sibling tempfile and
-/// rename, so a crash mid-write can never truncate the original.
-fn atomic_write(path: &str, bytes: &[u8]) -> anyhow::Result<()> {
-    let permissions = std::fs::metadata(path)
-        .map_err(|e| anyhow::anyhow!("failed reading metadata for '{}': {}", path, e))?
-        .permissions();
-    let dir = std::path::Path::new(path)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-
-    let mut tmp = tempfile::NamedTempFile::new_in(&dir)
-        .map_err(|e| anyhow::anyhow!("failed creating tempfile in '{}': {}", dir.display(), e))?;
-    tmp.write_all(bytes)
-        .map_err(|e| anyhow::anyhow!("failed writing tempfile: {}", e))?;
-    tmp.as_file()
-        .set_permissions(permissions)
-        .map_err(|e| anyhow::anyhow!("failed preserving file permissions: {}", e))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| anyhow::anyhow!("failed syncing tempfile: {}", e))?;
-    tmp.persist(path)
-        .map_err(|e| anyhow::anyhow!("failed replacing '{}': {}", path, e))?;
-    if let Ok(directory) = std::fs::File::open(&dir) {
-        directory
-            .sync_all()
-            .map_err(|e| anyhow::anyhow!("failed syncing '{}': {}", dir.display(), e))?;
-    }
-    Ok(())
-}
-
-/// Watch `path` with kqueue and re-run the pipeline to stdout on every change.
-fn watch_file(pipeline: &Arc<crate::core::Pipeline>, file_path: &str) -> anyhow::Result<()> {
-    let watch_path = file_path.to_string();
-    let pipeline_ref = Arc::clone(pipeline);
-
-    platform::run_watch_loop(file_path, move |event| {
-        match event {
-            platform::WatchEvent::Interrupted => {
-                eprintln!("\nse: Interrupted, exiting watch.");
-                return Ok(false);
-            }
-            platform::WatchEvent::FileDeleted => {}
-            platform::WatchEvent::FileChanged => {}
-        }
-
-        match MmapSource::open(&watch_path) {
-            Ok(source) => {
-                let stdout = io::stdout();
-                let mut out = io::BufWriter::new(stdout.lock());
-                if let Err(e) = run_pipeline(&pipeline_ref, &source, &mut out) {
-                    eprintln!("se: pipeline error: {}", e);
+    std::fs::create_dir_all(&directory)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| {
+            let set_mode = |file: &File| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
                 }
-                let _ = out.flush();
+                let _ = file;
+                Ok(())
+            };
+            files::write_atomically(&destination, MAN_PAGE, set_mode, || Ok(()))
+        })
+        .with_context(|| format!("cannot install the manual as '{}'", destination.display()))?;
+    writeln!(stdout()?, "{}", destination.display()).context("cannot write output")
+}
+
+/// Re-run the program over `path` whenever it changes. Each run starts from a
+/// fresh program state, so awk totals describe the file as it is now.
+fn watch(program: &str, options: &Options, path: &Path) -> Result<u8> {
+    let once = || -> Result<()> {
+        se_rs::with_stack(|| {
+            let mut session = Session::new(program, options, Box::new(stdout()?))?;
+            session.begin()?;
+            if session.wants_input() {
+                let source = MmapSource::open(path)?;
+                session.transform(source.as_slice(), path.as_os_str().as_encoded_bytes())?;
             }
-            Err(e) => eprintln!("se: failed to re-read '{}': {}", watch_path, e),
+            session.finish()?;
+            Ok(())
+        })
+    };
+    // Reject a malformed program now rather than on the first change.
+    se_rs::with_stack(|| Session::new(program, options, Box::new(std::io::sink())).map(drop))?;
+
+    se_rs::run_watch_loop(path, |event| {
+        if let WatchEvent::Interrupted = event {
+            eprintln!("\nse: interrupted");
+            return Ok(false);
+        }
+        if let Err(error) = once() {
+            report(&error);
         }
         Ok(true)
-    })
+    })?;
+    Ok(0)
 }

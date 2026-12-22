@@ -232,22 +232,22 @@ done
 
 ### How do I search recursively?
 
-`se` deliberately leaves traversal to a path enumerator.
-
 ```sh
-find . -type f -name '*.rs' -exec se '/unsafe/' {} +
+se -r '/unsafe/'
+se -r -g '*.rs' '/unsafe/' src
 ```
 
-To honor ignore files and hidden-file rules, ask ripgrep only for paths:
+Results look like `src/main.rs:55:    unsafe {`. Ignored, hidden, and binary files
+are skipped; `--no-ignore` and `--hidden` include the first two.
+
+### How do I rename something across a project?
 
 ```sh
-rg --files -0 -g '*.rs' |
-while IFS= read -r -d '' file; do
-    se '/unsafe/' "$file"
-done
+se -r --diff 's/\bold_name\b/new_name/g' src
+se -r -i 's/\bold_name\b/new_name/g' src
 ```
 
-The NUL separator preserves spaces, tabs, quotes, and newlines in file names.
+The first command shows the changes and the second makes them.
 Recursive output still lacks path labels unless the loop prints them.
 
 ### How do I search compressed logs?
@@ -498,14 +498,11 @@ understand context. A sentence saying "no network problem" still matches.
 
 `se` currently has no native equivalent for these common switches:
 
-- recursive path traversal and ignore-file handling;
-- file-name prefixes or "files with matches" output;
-- grep's status 1 for no match;
-- source line numbers;
+- grep's "files with matches" output;
 - before/after context lines;
 - sorted output or stable ordering of associative-array keys;
 - sed numeric addresses, ranges, hold space, labels, and general branching;
-- full awk regex operators, `getline`, user functions, or output redirection;
+- awk `getline`, pipes, or output redirection;
 - PCRE look-around and regex backreferences;
 - format-aware JSON, CSV, XML, or programming-language parsing.
 

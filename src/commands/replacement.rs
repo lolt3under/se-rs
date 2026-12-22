@@ -11,6 +11,8 @@
 //! - `$$` — a literal `$` (ripgrep dialect). se does not treat a bare `$` as a
 //!   literal, so sed's plain-`$` semantics (where `$$` renders as `$$`) are
 //!   intentionally not adopted — the `$`-based group syntax takes precedence.
+//! - `\U` / `\L` upper- or lowercase everything up to `\E`; `\u` / `\l` affect
+//!   only the next character (GNU sed).
 //! - `\n \t \r \\`, `\xNN` (a raw byte, e.g. `\x00` for NUL), and `\<char>` —
 //!   the same escapes the rest of `se` uses.
 //!
@@ -19,7 +21,7 @@
 //! it keeps a flattened literal so `SubstituteCommand` can take its
 //! allocation-free shared-`Arc` fast path.
 
-use crate::engine::{MatchCaps, StructuralRegex};
+use crate::engine::StructuralRegex;
 
 /// Sentinel group index that never participates, used for unresolved names so
 /// they render as empty without a separate enum variant.
@@ -31,6 +33,16 @@ enum Segment {
     Literal(Vec<u8>),
     /// Reference to capture group `n` (0 = whole match).
     Group(usize),
+    /// `\U`, `\L`, or `\E`: convert everything that follows, or stop.
+    Case(Option<Case>),
+    /// `\u` or `\l`: convert the next character only.
+    CaseNext(Case),
+}
+
+#[derive(Clone, Copy)]
+enum Case {
+    Upper,
+    Lower,
 }
 
 /// A parsed `s///` replacement.
@@ -88,6 +100,17 @@ impl ReplacementTemplate {
                             i += 2;
                         } // malformed → literal `x`
                     },
+                    b'U' | b'L' | b'E' | b'u' | b'l' => {
+                        flush(&mut segments, &mut cur);
+                        segments.push(match n {
+                            b'U' => Segment::Case(Some(Case::Upper)),
+                            b'L' => Segment::Case(Some(Case::Lower)),
+                            b'E' => Segment::Case(None),
+                            b'u' => Segment::CaseNext(Case::Upper),
+                            _ => Segment::CaseNext(Case::Lower),
+                        });
+                        i += 2;
+                    }
                     other => {
                         cur.push(other);
                         i += 2;
@@ -170,18 +193,59 @@ impl ReplacementTemplate {
         self.literal.as_deref()
     }
 
-    /// Render the template for one match into `into`. `buf` is the slice the
-    /// capture spans in `caps` are relative to (the matched view).
-    pub fn render(&self, buf: &[u8], caps: &MatchCaps, into: &mut Vec<u8>) {
-        for seg in &self.segments {
-            match seg {
-                Segment::Literal(b) => into.extend_from_slice(b),
-                Segment::Group(i) => {
-                    if let Some((s, e)) = caps.group(*i) {
-                        into.extend_from_slice(&buf[s..e]);
-                    }
+    /// Render the template for one match into `into`. `group` gives the span of
+    /// each capture group within `text`.
+    pub fn render(
+        &self,
+        text: &[u8],
+        group: impl Fn(usize) -> Option<(usize, usize)>,
+        into: &mut Vec<u8>,
+    ) {
+        let mut mode = None;
+        let mut next = None;
+        for segment in &self.segments {
+            let bytes = match segment {
+                Segment::Literal(bytes) => bytes.as_slice(),
+                Segment::Group(n) => match group(*n) {
+                    Some((start, end)) => &text[start..end],
+                    None => continue,
+                },
+                Segment::Case(case) => {
+                    mode = *case; // a pending `\u` survives, so `\u\L&` works
+                    continue;
                 }
+                Segment::CaseNext(case) => {
+                    next = Some(*case);
+                    continue;
+                }
+            };
+            if mode.is_none() && next.is_none() {
+                into.extend_from_slice(bytes);
+            } else if !bytes.is_empty() {
+                convert_case(bytes, mode, next.take(), into);
             }
+        }
+    }
+}
+
+/// Append `bytes` with its first character converted by `first` and the rest by
+/// `mode`. Bytes that are not valid UTF-8 are copied unchanged.
+fn convert_case(bytes: &[u8], mode: Option<Case>, first: Option<Case>, into: &mut Vec<u8>) {
+    fn push(c: char, into: &mut Vec<u8>) {
+        into.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+    }
+    let mut first = first;
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match first.take().or(mode) {
+                Some(Case::Upper) => c.to_uppercase().for_each(|c| push(c, into)),
+                Some(Case::Lower) => c.to_lowercase().for_each(|c| push(c, into)),
+                None => push(c, into),
+            }
+        }
+        if !chunk.invalid().is_empty() {
+            first = None;
+            into.extend_from_slice(chunk.invalid());
         }
     }
 }

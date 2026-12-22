@@ -149,7 +149,7 @@ impl SemanticMatcher {
     /// True if `text` mentions any expansion of the concept.
     #[inline]
     pub fn is_match(&self, text: &[u8]) -> bool {
-        self.re.find_iter(text).next().is_some()
+        self.re.is_match(text)
     }
 }
 

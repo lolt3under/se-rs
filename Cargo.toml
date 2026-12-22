@@ -1,18 +1,24 @@
 [package]
 name = "se-rs"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.85"
-description = "A structural text editor for searching and rewriting byte ranges"
+description = "Structural search and editing of text, with a local MCP server for AI agents"
 authors = ["lolt3under <96406281+lolt3under@users.noreply.github.com>"]
 readme = "README.md"
 homepage = "https://xer0x.in"
 repository = "https://github.com/lolt3under/se-rs"
 license = "BSD-3-Clause"
-keywords = ["text", "regex", "grep", "sed", "awk"]
+keywords = ["regex", "grep", "sed", "awk", "mcp"]
 categories = ["command-line-utilities", "text-processing"]
-exclude = ["/.github/", "/dist/", "/homebrew-tap/", "/packaging/", "/target/"]
+exclude = ["/.github/", "/dist/", "/fuzz/", "/homebrew-tap/", "/packaging/", "/target/"]
 publish = ["crates-io"]
+
+# The library exists so the binary, the test suites, and the fuzz targets share
+# one engine. Its API is not covered by the project's stability promise.
+[lib]
+name = "se_rs"
+path = "src/lib.rs"
 
 [[bin]]
 name = "se"
@@ -23,9 +29,12 @@ path = "src/main.rs"
 [profile.release]
 lto = "fat"
 codegen-units = 1
-panic = "abort"
 opt-level = 3
 strip = "debuginfo"
+
+# The tests spend their time inside the regex engine.
+[profile.dev.package."*"]
+opt-level = 2
 
 [dependencies]
 # File mapping, platform hints, the stdin spill buffer, and atomic rewrites.
@@ -33,9 +42,19 @@ memmap2 = "0.9.11"
 libc = "0.2"
 tempfile = "3.27.0"
 
-# Matching. Literal patterns use the local SIMD scanner; other patterns use
-# regex-automata.
+# Matching. Literal patterns use memchr's vectorized substring search; other
+# patterns use regex-automata. regex-syntax lets the optimizer inspect a parsed
+# pattern (is it a literal? can it cross a newline?).
+memchr = "2.7"
+regex-syntax = "0.8.5"
 regex-automata = { version = "0.4", features = ["std", "perf", "syntax", "meta"] }
+
+# Directory walks that respect .gitignore. Later releases do not compile with
+# Rust 1.85 and do not declare it.
+ignore = ">=0.4.23, <0.4.26"
+
+# The MCP server speaks JSON-RPC.
+serde_json = "1"
 
 # Command-line parsing and error propagation.
 clap = { version = "4.5", features = ["derive"] }

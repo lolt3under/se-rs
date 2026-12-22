@@ -1,667 +1,764 @@
 //! Tree-walking evaluator for the awk sub-language.
+//!
+//! Three entry points evaluate an expression: [`Interp::eval`] produces a
+//! [`Value`], [`Interp::num`] a number, and [`Interp::append`] text at the end
+//! of a buffer. The last two let common work (summing a field, printing,
+//! building an array key) read input bytes without allocating.
+
+mod builtins;
+mod record;
+mod statements;
 
 use super::ast::*;
-use super::printf::sprintf;
-use super::value::Value;
-use anyhow::{Result, anyhow};
+use super::regex::AwkRegex;
+use super::text::{char_len, chars};
+use super::value::{Bytes, Value, input_truthy, parse_prefix};
+use crate::core::Output;
+use anyhow::{Result, anyhow, bail};
+use record::{Record, Separator};
+use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::io::Write;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-/// Non-local control flow produced by `break`/`continue`/`next`.
+/// Highest field number that can be assigned; a guard against `$1e18 = 1`.
+const MAX_FIELDS: usize = 10_000_000;
+/// Longest string a program may build.
+const MAX_STRING: usize = 1 << 30;
+/// Compiled dynamic regexes kept before the cache is emptied.
+const REGEX_CACHE: usize = 256;
+/// Stack that awk calls may use; the rest is left for the innermost call.
+const MAX_STACK: usize = crate::STACK / 2;
+
 enum Flow {
     Normal,
     Break,
     Continue,
     Next,
+    Exit,
+    Return(Value),
 }
 
-/// Mutable interpreter state, persisting across all records of a run.
-pub struct Interp {
-    vars: HashMap<String, Value>,
-    arrays: HashMap<String, HashMap<String, Value>>,
+/// `next` or `exit` on its way out of a user function. Not a real error:
+/// [`unwind`] turns it back into control flow.
+#[derive(Debug)]
+enum Unwind {
+    Next,
+    Exit,
+}
+
+impl std::fmt::Display for Unwind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "awk: {self:?} left a function outside any rule")
+    }
+}
+
+impl std::error::Error for Unwind {}
+
+/// Turn an [`Unwind`] back into control flow; pass real errors on.
+fn unwind(error: anyhow::Error) -> Result<Flow> {
+    Ok(match error.downcast::<Unwind>()? {
+        Unwind::Next => Flow::Next,
+        Unwind::Exit => Flow::Exit,
+    })
+}
+
+/// An associative array that iterates in insertion order. awk leaves the order
+/// unspecified; a stable one makes `for (k in a)` output reproducible.
+#[derive(Default)]
+struct Array {
+    entries: HashMap<Box<[u8]>, (u64, Value)>,
+    inserted: u64,
+}
+
+impl Array {
+    /// The element for `key`, created unset if missing, as awk requires.
+    fn element(&mut self, key: &[u8]) -> &mut Value {
+        // The borrow checker rejects returning from `get_mut` directly.
+        if !self.entries.contains_key(key) {
+            self.inserted += 1;
+            self.entries
+                .insert(Box::from(key), (self.inserted, Value::Uninit));
+        }
+        &mut self.entries.get_mut(key).expect("just inserted").1
+    }
+
+    fn keys(&self) -> Vec<Box<[u8]>> {
+        let mut keys: Vec<_> = self.entries.iter().map(|(k, v)| (v.0, k)).collect();
+        keys.sort_unstable_by_key(|&(order, _)| order);
+        keys.into_iter().map(|(_, k)| k.clone()).collect()
+    }
+}
+
+/// One slot of a function call's frame.
+#[derive(Clone)]
+enum Slot {
+    Scalar(Value),
+    /// Index into `Interp::arrays`.
+    Array(usize),
+}
+
+/// A resolved assignment target, so that `a[i++] += 1` evaluates `i++` once.
+enum Place {
+    Var(Var),
+    Field(usize),
+    Element(usize, Box<[u8]>),
+}
+
+/// Values of the special variables, in the form their users need.
+struct Specials {
     nr: f64,
-    field0: String,
-    fields: Vec<String>,
+    fnr: f64,
+    rstart: f64,
+    rlength: f64,
+    fs: Value,
+    ofs: Bytes,
+    ors: Bytes,
+    subsep: Bytes,
+    convfmt: Bytes,
+    ofmt: Bytes,
+    filename: Value,
+}
+
+/// Interpreter state, persisting across the records and files of a run.
+pub struct Interp {
+    prog: Rc<Program>,
+    globals: Vec<Value>,
+    /// The first `globals.len()` arrays belong to the globals; the rest are
+    /// local to running functions.
+    arrays: Vec<Array>,
+    free_arrays: Vec<usize>,
+    /// Frames of all running functions; `frame` is where the current one starts.
+    locals: Vec<Slot>,
+    frame: usize,
+    record: Record,
+    separator: Separator,
+    specials: Specials,
+    range_active: Vec<bool>,
+    regexes: HashMap<Bytes, Rc<AwkRegex>>,
     rng: u64,
     seed: f64,
+    file: usize,
+    exiting: bool,
+    exit_status: Option<i32>,
+    steps_left: u64,
+    /// Set from another thread to stop the program.
+    interrupt: Option<Arc<AtomicBool>>,
+    stack_base: usize,
+    /// Reused buffers for output lines and array keys.
+    line: Vec<u8>,
+    key: Vec<u8>,
 }
 
-impl Default for Interp {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+const RNG_SEED: u64 = 0x2545_F491_4F6C_DD1D;
 
 impl Interp {
-    pub fn new() -> Self {
-        Interp {
-            vars: HashMap::new(),
-            arrays: HashMap::new(),
-            nr: 0.0,
-            field0: String::new(),
-            fields: Vec::new(),
-            rng: 0x2545_F491_4F6C_DD1D,
+    /// `environment` fills `ENVIRON`.
+    pub fn new(prog: Rc<Program>, environment: bool) -> Self {
+        let globals = prog.globals.len();
+        let mut interp = Interp {
+            globals: vec![Value::Uninit; globals],
+            arrays: (0..globals).map(|_| Array::default()).collect(),
+            free_arrays: Vec::new(),
+            locals: Vec::new(),
+            frame: 0,
+            record: Record::default(),
+            separator: Separator::Blanks,
+            specials: Specials {
+                nr: 0.0,
+                fnr: 0.0,
+                rstart: 0.0,
+                rlength: -1.0,
+                fs: Value::str(b" "),
+                ofs: Rc::from(&b" "[..]),
+                ors: Rc::from(&b"\n"[..]),
+                subsep: Rc::from(&b"\x1c"[..]),
+                convfmt: Rc::from(&b"%.6g"[..]),
+                ofmt: Rc::from(&b"%.6g"[..]),
+                filename: Value::Uninit,
+            },
+            range_active: vec![false; prog.ranges],
+            regexes: HashMap::new(),
+            rng: RNG_SEED,
             seed: 0.0,
-        }
-    }
-
-    // -- special variables --------------------------------------------------
-
-    fn special(&self, name: &str, default: &str) -> String {
-        self.vars
-            .get(name)
-            .map(|v| v.to_str(self.convfmt_raw()))
-            .unwrap_or_else(|| default.to_string())
-    }
-
-    fn convfmt_raw(&self) -> &str {
-        "%.6g"
-    }
-
-    fn fs(&self) -> String {
-        self.special("FS", " ")
-    }
-    fn ofs(&self) -> String {
-        self.special("OFS", " ")
-    }
-    fn ors(&self) -> String {
-        self.special("ORS", "\n")
-    }
-    fn subsep(&self) -> String {
-        self.special("SUBSEP", "\u{1c}")
-    }
-
-    // -- record / fields ----------------------------------------------------
-
-    /// Load a new record (one incoming view) and bump `NR`.
-    pub fn set_record(&mut self, record: &[u8]) {
-        let mut s = String::from_utf8_lossy(record).into_owned();
-        if s.ends_with('\n') {
-            s.pop();
-            if s.ends_with('\r') {
-                s.pop();
+            file: 0,
+            exiting: false,
+            exit_status: None,
+            steps_left: u64::MAX,
+            interrupt: None,
+            stack_base: 0,
+            line: Vec::new(),
+            key: Vec::new(),
+            prog,
+        };
+        if let Some(environ) = interp.global_slot("ENVIRON").filter(|_| environment) {
+            for (name, value) in std::env::vars_os() {
+                let value = Value::Input(Rc::from(value.as_encoded_bytes()));
+                *interp.arrays[environ].element(name.as_encoded_bytes()) = value;
             }
         }
-        self.field0 = s;
-        self.resplit();
-        self.nr += 1.0;
+        interp
     }
 
-    fn resplit(&mut self) {
-        let fs = self.fs();
-        self.fields = split_record(&self.field0, &fs);
+    fn global_slot(&self, name: &str) -> Option<usize> {
+        self.prog.globals.iter().position(|g| g == name)
     }
 
-    fn rebuild_record(&mut self) {
-        let ofs = self.ofs();
-        self.field0 = self.fields.join(&ofs);
+    pub fn set_limits(&mut self, steps: Option<u64>, interrupt: Option<Arc<AtomicBool>>) {
+        self.steps_left = steps.unwrap_or(u64::MAX);
+        self.interrupt = interrupt;
     }
 
-    fn get_field(&self, i: usize) -> Value {
-        if i == 0 {
-            Value::Str(self.field0.clone())
-        } else if i <= self.fields.len() {
-            Value::Str(self.fields[i - 1].clone())
-        } else {
-            Value::uninit()
+    /// Assign a variable from the command line. A name the program never
+    /// mentions is accepted and has no effect.
+    pub fn assign(&mut self, name: &str, value: &str) -> Result<()> {
+        let is_name = name
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()));
+        if name.is_empty() || !is_name {
+            bail!("awk: invalid variable name '{name}'");
+        }
+        let value = Value::Input(Rc::from(super::lexer::unescape(value.as_bytes())));
+        if let Some(special) = Special::from_name(name) {
+            return self.set_special(special, value);
+        }
+        if let Some(slot) = self.global_slot(name) {
+            if self.prog.global_arrays[slot] {
+                bail!("awk: cannot assign '{name}': the program uses it as an array");
+            }
+            self.globals[slot] = value;
+        }
+        Ok(())
+    }
+
+    // -- phases --------------------------------------------------------------
+
+    pub fn run_begin(&mut self, out: &Output) -> Result<()> {
+        let prog = Rc::clone(&self.prog);
+        self.enter();
+        self.top_level(&prog.begin, out).map(drop)
+    }
+
+    /// Note which input is being read, resetting `FNR` when it changes.
+    pub fn enter_file(&mut self, index: usize, name: &[u8]) {
+        if self.file != index {
+            self.file = index;
+            self.specials.fnr = 0.0;
+            self.specials.filename = Value::Input(Rc::from(name));
         }
     }
 
-    fn set_field(&mut self, i: usize, v: Value) {
-        let s = v.to_str(self.convfmt_raw());
-        if i == 0 {
-            self.field0 = s;
-            self.resplit();
-            return;
+    pub fn run_record(&mut self, view: &[u8], out: &Output) -> Result<()> {
+        let prog = Rc::clone(&self.prog);
+        self.enter();
+        self.specials.nr += 1.0;
+        self.specials.fnr += 1.0;
+        let text = match view.strip_suffix(b"\n") {
+            Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+            None => view,
+        };
+        self.set_record(text);
+        for rule in &prog.main {
+            let go_on = match self.selects(&rule.pattern, out) {
+                Ok(true) => self.top_level(&rule.body, out)?,
+                Ok(false) => true,
+                Err(error) => self.leave(unwind(error)?),
+            };
+            if !go_on {
+                break;
+            }
         }
-        if i > self.fields.len() {
-            self.fields.resize(i, String::new());
-        }
-        self.fields[i - 1] = s;
-        self.rebuild_record();
+        Ok(())
     }
 
-    // -- program execution --------------------------------------------------
+    /// Run the `END` rules. `exit` in an earlier phase still runs them, once.
+    pub fn run_end(&mut self, out: &Output) -> Result<()> {
+        let prog = Rc::clone(&self.prog);
+        self.enter();
+        self.top_level(&prog.end, out).map(drop)
+    }
 
-    pub fn run(&mut self, stmts: &[Stmt], out: &mut dyn Write) -> Result<()> {
-        for s in stmts {
-            match self.exec(s, out)? {
-                Flow::Normal => {}
-                Flow::Next => break,
-                Flow::Break | Flow::Continue => {
-                    return Err(anyhow!("awk: break/continue outside a loop"));
+    pub fn exiting(&self) -> bool {
+        self.exiting
+    }
+
+    pub fn exit_status(&self) -> Option<i32> {
+        self.exit_status
+    }
+
+    /// Start a phase: forget frames an earlier error may have left behind.
+    fn enter(&mut self) {
+        self.stack_base = stack_position();
+        self.locals.clear();
+        self.frame = 0;
+    }
+
+    /// Run statements outside any function. False means stop: `next` or `exit`.
+    fn top_level(&mut self, stmts: &[Stmt], out: &Output) -> Result<bool> {
+        let flow = match self.exec_all(stmts, out) {
+            Ok(flow) => flow,
+            Err(error) => unwind(error)?,
+        };
+        Ok(self.leave(flow))
+    }
+
+    /// Act on the flow a rule ended with. False means run no further rules.
+    fn leave(&mut self, flow: Flow) -> bool {
+        self.exiting |= matches!(flow, Flow::Exit);
+        !matches!(flow, Flow::Next | Flow::Exit)
+    }
+
+    fn selects(&mut self, pattern: &Pattern, out: &Output) -> Result<bool> {
+        match pattern {
+            Pattern::Always => Ok(true),
+            Pattern::When(e) => self.truthy(e, out),
+            Pattern::Range(from, to, index) => {
+                if !self.range_active[*index] && !self.truthy(from, out)? {
+                    return Ok(false);
+                }
+                // The first record of a range can also be its last.
+                self.range_active[*index] = !self.truthy(to, out)?;
+                Ok(true)
+            }
+        }
+    }
+
+    // -- variables -----------------------------------------------------------
+
+    fn special(&mut self, special: Special) -> Value {
+        let s = &self.specials;
+        match special {
+            Special::Nr => Value::Num(s.nr),
+            Special::Fnr => Value::Num(s.fnr),
+            Special::Nf => {
+                self.split_fields();
+                Value::Num(self.record.fields.len() as f64)
+            }
+            Special::Rstart => Value::Num(s.rstart),
+            Special::Rlength => Value::Num(s.rlength),
+            Special::Fs => s.fs.clone(),
+            Special::Ofs => Value::Str(Rc::clone(&s.ofs)),
+            Special::Ors => Value::Str(Rc::clone(&s.ors)),
+            Special::Subsep => Value::Str(Rc::clone(&s.subsep)),
+            Special::Convfmt => Value::Str(Rc::clone(&s.convfmt)),
+            Special::Ofmt => Value::Str(Rc::clone(&s.ofmt)),
+            Special::Filename => s.filename.clone(),
+        }
+    }
+
+    fn set_special(&mut self, special: Special, value: Value) -> Result<()> {
+        match special {
+            Special::Nr => self.specials.nr = value.num(),
+            Special::Fnr => self.specials.fnr = value.num(),
+            Special::Rstart => self.specials.rstart = value.num(),
+            Special::Rlength => self.specials.rlength = value.num(),
+            Special::Filename => self.specials.filename = value,
+            Special::Nf => {
+                let n = value.num();
+                if n <= -1.0 {
+                    bail!("awk: NF cannot be negative");
+                }
+                self.resize_fields(n as usize)?;
+            }
+            Special::Fs => {
+                // A new FS applies from the next record on.
+                self.split_fields();
+                let text = value.to_bytes(&self.specials.convfmt);
+                self.separator = self.separator_for(&text)?;
+                self.specials.fs = value;
+            }
+            _ => {
+                let text = value.to_bytes(&self.specials.convfmt);
+                match special {
+                    Special::Ofs => {
+                        // Fields already assigned are joined with the old OFS.
+                        self.rebuild();
+                        self.specials.ofs = text;
+                    }
+                    Special::Ors => self.specials.ors = text,
+                    Special::Subsep => self.specials.subsep = text,
+                    Special::Convfmt => self.specials.convfmt = text,
+                    _ => self.specials.ofmt = text,
                 }
             }
         }
         Ok(())
     }
 
-    fn exec(&mut self, stmt: &Stmt, out: &mut dyn Write) -> Result<Flow> {
-        match stmt {
-            Stmt::Block(stmts) => {
-                for s in stmts {
-                    match self.exec(s, out)? {
-                        Flow::Normal => {}
-                        other => return Ok(other),
-                    }
-                }
-                Ok(Flow::Normal)
-            }
-            Stmt::Expr(e) => {
-                self.eval(e, out)?;
-                Ok(Flow::Normal)
-            }
-            Stmt::Print(args) => {
-                let ofs = self.ofs();
-                let ors = self.ors();
-                let mut parts = Vec::with_capacity(args.len());
-                if args.is_empty() {
-                    parts.push(self.field0.clone());
-                } else {
-                    for a in args {
-                        parts.push(self.eval(a, out)?.to_str(self.convfmt_raw()));
-                    }
-                }
-                out.write_all(parts.join(&ofs).as_bytes())?;
-                out.write_all(ors.as_bytes())?;
-                Ok(Flow::Normal)
-            }
-            Stmt::Printf(args) => {
-                let fmt = self.eval(&args[0], out)?.to_str(self.convfmt_raw());
-                let mut vals = Vec::with_capacity(args.len() - 1);
-                for a in &args[1..] {
-                    vals.push(self.eval(a, out)?);
-                }
-                out.write_all(sprintf(&fmt, &vals)?.as_bytes())?;
-                Ok(Flow::Normal)
-            }
-            Stmt::If(cond, then, els) => {
-                if self.eval(cond, out)?.truthy() {
-                    self.exec(then, out)
-                } else if let Some(e) = els {
-                    self.exec(e, out)
-                } else {
-                    Ok(Flow::Normal)
-                }
-            }
-            Stmt::While(cond, body) => {
-                while self.eval(cond, out)?.truthy() {
-                    match self.exec(body, out)? {
-                        Flow::Break => break,
-                        Flow::Next => return Ok(Flow::Next),
-                        _ => {}
-                    }
-                }
-                Ok(Flow::Normal)
-            }
-            Stmt::For {
-                init,
-                cond,
-                post,
-                body,
-            } => {
-                if let Some(i) = init {
-                    self.exec(i, out)?;
-                }
-                loop {
-                    if let Some(c) = cond {
-                        if !self.eval(c, out)?.truthy() {
-                            break;
-                        }
-                    }
-                    match self.exec(body, out)? {
-                        Flow::Break => break,
-                        Flow::Next => return Ok(Flow::Next),
-                        _ => {}
-                    }
-                    if let Some(p) = post {
-                        self.exec(p, out)?;
-                    }
-                }
-                Ok(Flow::Normal)
-            }
-            Stmt::ForIn { var, array, body } => {
-                let keys: Vec<String> = self
-                    .arrays
-                    .get(array)
-                    .map(|m| m.keys().cloned().collect())
-                    .unwrap_or_default();
-                for k in keys {
-                    self.vars.insert(var.clone(), Value::Str(k));
-                    match self.exec(body, out)? {
-                        Flow::Break => break,
-                        Flow::Next => return Ok(Flow::Next),
-                        _ => {}
-                    }
-                }
-                Ok(Flow::Normal)
-            }
-            Stmt::Delete { array, indices } => {
-                if indices.is_empty() {
-                    self.arrays.remove(array);
-                } else {
-                    let key = self.array_key(indices, out)?;
-                    if let Some(m) = self.arrays.get_mut(array) {
-                        m.remove(&key);
-                    }
-                }
-                Ok(Flow::Normal)
-            }
-            Stmt::Break => Ok(Flow::Break),
-            Stmt::Continue => Ok(Flow::Continue),
-            Stmt::Next => Ok(Flow::Next),
+    fn var(&mut self, var: Var) -> Result<Value> {
+        match var {
+            Var::Special(special) => Ok(self.special(special)),
+            Var::Global(slot) => Ok(self.globals[slot].clone()),
+            Var::Local(slot) => match &self.locals[self.frame + slot] {
+                Slot::Scalar(value) => Ok(value.clone()),
+                Slot::Array(_) => bail!("awk: an array was used as a scalar"),
+            },
         }
     }
 
-    // -- expression evaluation ---------------------------------------------
+    fn set_var(&mut self, var: Var, value: Value) -> Result<()> {
+        match var {
+            Var::Special(special) => self.set_special(special, value),
+            Var::Global(slot) => {
+                self.globals[slot] = value;
+                Ok(())
+            }
+            Var::Local(slot) => match &mut self.locals[self.frame + slot] {
+                Slot::Scalar(old) => {
+                    *old = value;
+                    Ok(())
+                }
+                Slot::Array(_) => bail!("awk: an array was used as a scalar"),
+            },
+        }
+    }
 
-    fn eval(&mut self, e: &Expr, out: &mut dyn Write) -> Result<Value> {
-        match e {
-            Expr::Num(n) => Ok(Value::Num(*n)),
-            Expr::Str(s) => Ok(Value::Str(s.clone())),
-            Expr::Var(name) => Ok(self.get_var(name)),
-            Expr::Field(idx) => {
-                let i = self.eval(idx, out)?.num();
-                if i < 0.0 {
-                    return Err(anyhow!("awk: negative field index"));
+    fn array(&self, var: Var) -> Result<usize> {
+        match var {
+            Var::Global(slot) => Ok(slot),
+            Var::Local(slot) => match self.locals[self.frame + slot] {
+                Slot::Array(array) => Ok(array),
+                Slot::Scalar(_) => bail!("awk: a scalar was used as an array"),
+            },
+            Var::Special(_) => bail!("awk: a special variable was used as an array"),
+        }
+    }
+
+    /// Evaluate subscripts and hand the joined key to `f`.
+    fn with_key<T>(
+        &mut self,
+        indices: &[Expr],
+        out: &Output,
+        f: impl FnOnce(&mut Self, &[u8]) -> T,
+    ) -> Result<T> {
+        // Subscripts may themselves index arrays, so take the shared buffer.
+        let mut key = std::mem::take(&mut self.key);
+        key.clear();
+        let mut result = Ok(());
+        for (i, index) in indices.iter().enumerate() {
+            if i > 0 {
+                key.extend_from_slice(&self.specials.subsep);
+            }
+            result = self.append(index, &mut key, out);
+            if result.is_err() {
+                break;
+            }
+        }
+        let result = result.map(|()| f(self, &key));
+        self.key = key;
+        result
+    }
+
+    fn place(&mut self, target: &LValue, out: &Output) -> Result<Place> {
+        Ok(match target {
+            LValue::Var(var) => Place::Var(*var),
+            LValue::Field(index) => Place::Field(self.field_index(index, out)?),
+            LValue::Index(array, indices) => {
+                let array = self.array(*array)?;
+                let key = self.with_key(indices, out, |_, key| Box::from(key))?;
+                Place::Element(array, key)
+            }
+        })
+    }
+
+    fn load(&mut self, place: &Place) -> Result<Value> {
+        match place {
+            Place::Var(var) => self.var(*var),
+            Place::Field(n) => Ok(self.field(*n)),
+            Place::Element(array, key) => Ok(self.arrays[*array].element(key).clone()),
+        }
+    }
+
+    fn store(&mut self, place: &Place, value: Value) -> Result<()> {
+        match place {
+            Place::Var(var) => self.set_var(*var, value),
+            Place::Field(n) => self.set_field(*n, value),
+            Place::Element(array, key) => {
+                *self.arrays[*array].element(key) = value;
+                Ok(())
+            }
+        }
+    }
+
+    /// Replace a number with `f` of it, returning the old and new numbers.
+    fn update(
+        &mut self,
+        target: &LValue,
+        out: &Output,
+        f: impl FnOnce(f64) -> Result<f64>,
+    ) -> Result<(f64, f64)> {
+        // Counting in an array is awk's favourite idiom: hash the key once and
+        // do not allocate it.
+        if let LValue::Index(array, indices) = target {
+            let array = self.array(*array)?;
+            return self.with_key(indices, out, |ip, key| {
+                let element = ip.arrays[array].element(key);
+                let old = element.num();
+                let new = f(old)?;
+                *element = Value::Num(new);
+                Ok((old, new))
+            })?;
+        }
+        let place = self.place(target, out)?;
+        let old = self.load(&place)?.num();
+        let new = f(old)?;
+        self.store(&place, Value::Num(new))?;
+        Ok((old, new))
+    }
+
+    // -- expressions ---------------------------------------------------------
+
+    fn eval(&mut self, e: &Expr, out: &Output) -> Result<Value> {
+        Ok(match e {
+            Expr::Str(s) => Value::Str(Rc::clone(s)),
+            Expr::Var(var) => self.var(*var)?,
+            Expr::Field(index) => {
+                let n = self.field_index(index, out)?;
+                self.field(n)
+            }
+            Expr::Index(array, indices) => {
+                let array = self.array(*array)?;
+                self.with_key(indices, out, |ip, key| {
+                    ip.arrays[array].element(key).clone()
+                })?
+            }
+            Expr::Concat(_) => {
+                let mut text = Vec::new();
+                self.append(e, &mut text, out)?;
+                self.built(text.len())?;
+                Value::Str(Rc::from(text))
+            }
+            Expr::Ternary(cond, yes, no) => {
+                let branch = if self.truthy(cond, out)? { yes } else { no };
+                self.eval(branch, out)?
+            }
+            Expr::Assign(target, value) => {
+                let value = self.eval(value, out)?;
+                let place = self.place(target, out)?;
+                self.store(&place, value.clone())?;
+                value
+            }
+            Expr::Call(function, args) => self.call(*function, args, out)?,
+            Expr::Builtin(builtin, args) => self.builtin(*builtin, args, out)?,
+            Expr::Regex(_)
+            | Expr::Match { .. }
+            | Expr::Logical(..)
+            | Expr::In(..)
+            | Expr::Unary(UnOp::Not, _)
+            | Expr::Binary(
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne,
+                ..,
+            ) => Value::bool(self.truthy(e, out)?),
+            Expr::Num(_)
+            | Expr::Unary(..)
+            | Expr::Binary(..)
+            | Expr::Update(..)
+            | Expr::Incr { .. } => Value::Num(self.num(e, out)?),
+        })
+    }
+
+    fn num(&mut self, e: &Expr, out: &Output) -> Result<f64> {
+        Ok(match e {
+            Expr::Num(n) => *n,
+            Expr::Var(Var::Global(slot)) => self.globals[*slot].num(),
+            Expr::Var(Var::Special(Special::Nr)) => self.specials.nr,
+            Expr::Field(index) => {
+                let n = self.field_index(index, out)?;
+                match self.field_text(n) {
+                    Some(text) => parse_prefix(text),
+                    None => self.field(n).num(),
                 }
-                Ok(self.get_field(i as usize))
             }
-            Expr::Index(name, idx) => {
-                let key = self.array_key(idx, out)?;
-                Ok(self
-                    .arrays
-                    .get(name)
-                    .and_then(|m| m.get(&key))
-                    .cloned()
-                    .unwrap_or_else(Value::uninit))
+            Expr::Unary(UnOp::Neg, x) => -self.num(x, out)?,
+            Expr::Unary(UnOp::Pos, x) => self.num(x, out)?,
+            Expr::Binary(op, a, b) if !op.is_comparison() => {
+                let a = self.num(a, out)?;
+                let b = self.num(b, out)?;
+                arithmetic(*op, a, b)?
             }
-            Expr::Call(name, args) => self.call(name, args, out),
-            Expr::Unary(op, x) => {
-                let v = self.eval(x, out)?;
-                Ok(match op {
-                    UnOp::Neg => Value::Num(-v.num()),
-                    UnOp::Pos => Value::Num(v.num()),
-                    UnOp::Not => Value::Num(if v.truthy() { 0.0 } else { 1.0 }),
-                })
-            }
-            Expr::Binary(op, a, b) => {
-                let va = self.eval(a, out)?;
-                let vb = self.eval(b, out)?;
-                eval_binary(*op, va, vb)
-            }
-            Expr::Concat(a, b) => {
-                let sa = self.eval(a, out)?.to_str(self.convfmt_raw());
-                let sb = self.eval(b, out)?.to_str(self.convfmt_raw());
-                Ok(Value::Str(sa + &sb))
-            }
-            Expr::Logical(op, a, b) => {
-                let la = self.eval(a, out)?.truthy();
-                let r = match op {
-                    LogOp::And => la && self.eval(b, out)?.truthy(),
-                    LogOp::Or => la || self.eval(b, out)?.truthy(),
-                };
-                Ok(Value::Num(if r { 1.0 } else { 0.0 }))
-            }
-            Expr::Ternary(c, a, b) => {
-                if self.eval(c, out)?.truthy() {
-                    self.eval(a, out)
-                } else {
-                    self.eval(b, out)
-                }
-            }
-            Expr::In(key, array) => {
-                let k = self.eval(key, out)?.to_str(self.convfmt_raw());
-                let present = self.arrays.get(array).is_some_and(|m| m.contains_key(&k));
-                Ok(Value::Num(if present { 1.0 } else { 0.0 }))
-            }
-            Expr::Assign(op, lv, rhs) => {
-                let rv = self.eval(rhs, out)?;
-                let nv = if matches!(op, AssignOp::Set) {
-                    rv
-                } else {
-                    let cur = self.load_lvalue(lv, out)?.num();
-                    let r = rv.num();
-                    Value::Num(match op {
-                        AssignOp::Add => cur + r,
-                        AssignOp::Sub => cur - r,
-                        AssignOp::Mul => cur * r,
-                        AssignOp::Div => {
-                            if r == 0.0 {
-                                return Err(anyhow!("division by zero"));
-                            }
-                            cur / r
-                        }
-                        AssignOp::Mod => {
-                            if r == 0.0 {
-                                return Err(anyhow!("division by zero in %"));
-                            }
-                            cur % r
-                        }
-                        AssignOp::Pow => cur.powf(r),
-                        AssignOp::Set => unreachable!(),
-                    })
-                };
-                self.store_lvalue(lv, nv.clone(), out)?;
-                Ok(nv)
+            Expr::Update(op, target, value) => {
+                let value = self.num(value, out)?;
+                self.update(target, out, |old| arithmetic(*op, old, value))?
+                    .1
             }
             Expr::Incr { lvalue, delta, pre } => {
-                let old = self.load_lvalue(lvalue, out)?.num();
-                let new = Value::Num(old + delta);
-                self.store_lvalue(lvalue, new.clone(), out)?;
-                Ok(if *pre { new } else { Value::Num(old) })
+                let (old, new) = self.update(lvalue, out, |old| Ok(old + delta))?;
+                if *pre { new } else { old }
             }
-        }
+            _ => self.eval(e, out)?.num(),
+        })
     }
 
-    fn get_var(&self, name: &str) -> Value {
-        match name {
-            "NR" => Value::Num(self.nr),
-            "NF" => Value::Num(self.fields.len() as f64),
-            _ => self.vars.get(name).cloned().unwrap_or_else(Value::uninit),
-        }
+    fn truthy(&mut self, e: &Expr, out: &Output) -> Result<bool> {
+        Ok(match e {
+            Expr::Regex(re) => {
+                self.rebuild();
+                re.is_match(&self.record.text)
+            }
+            Expr::Match { text, re, negate } => self.matches(text, re, out)? != *negate,
+            Expr::Unary(UnOp::Not, x) => !self.truthy(x, out)?,
+            Expr::Logical(LogOp::And, a, b) => self.truthy(a, out)? && self.truthy(b, out)?,
+            Expr::Logical(LogOp::Or, a, b) => self.truthy(a, out)? || self.truthy(b, out)?,
+            Expr::Binary(op, a, b) if op.is_comparison() => {
+                let a = self.eval(a, out)?;
+                let b = self.eval(b, out)?;
+                self.compare(*op, &a, &b)
+            }
+            Expr::In(indices, array) => {
+                let array = self.array(*array)?;
+                self.with_key(indices, out, |ip, key| {
+                    ip.arrays[array].entries.contains_key(key)
+                })?
+            }
+            Expr::Field(index) => {
+                let n = self.field_index(index, out)?;
+                match self.field_text(n) {
+                    Some(text) => input_truthy(text),
+                    None => self.field(n).truthy(),
+                }
+            }
+            _ => self.eval(e, out)?.truthy(),
+        })
     }
 
-    fn load_lvalue(&mut self, lv: &LValue, out: &mut dyn Write) -> Result<Value> {
-        match lv {
-            LValue::Var(name) => Ok(self.get_var(name)),
-            LValue::Field(idx) => {
-                let i = self.eval(idx, out)?.num();
-                Ok(self.get_field(i.max(0.0) as usize))
-            }
-            LValue::Index(name, idx) => {
-                let key = self.array_key(idx, out)?;
-                Ok(self
-                    .arrays
-                    .get(name)
-                    .and_then(|m| m.get(&key))
-                    .cloned()
-                    .unwrap_or_else(Value::uninit))
-            }
-        }
-    }
-
-    fn store_lvalue(&mut self, lv: &LValue, v: Value, out: &mut dyn Write) -> Result<()> {
-        match lv {
-            LValue::Var(name) => {
-                if name == "NF" {
-                    let n = v.num().max(0.0) as usize;
-                    self.fields.resize(n, String::new());
-                    self.rebuild_record();
+    /// Append the string value of `e`.
+    fn append(&mut self, e: &Expr, text: &mut Vec<u8>, out: &Output) -> Result<()> {
+        match e {
+            Expr::Str(s) => text.extend_from_slice(s),
+            Expr::Field(index) => {
+                let n = self.field_index(index, out)?;
+                if let Some(field) = self.field_text(n) {
+                    text.extend_from_slice(field);
                 } else {
-                    self.vars.insert(name.clone(), v);
+                    let value = self.field(n);
+                    value.append(&self.specials.convfmt, text);
                 }
-                Ok(())
             }
-            LValue::Field(idx) => {
-                let i = self.eval(idx, out)?.num();
-                if i < 0.0 {
-                    return Err(anyhow!("awk: negative field index"));
+            Expr::Concat(parts) => {
+                for part in parts {
+                    self.append(part, text, out)?;
                 }
-                self.set_field(i as usize, v);
-                Ok(())
             }
-            LValue::Index(name, idx) => {
-                let key = self.array_key(idx, out)?;
-                self.arrays.entry(name.clone()).or_default().insert(key, v);
-                Ok(())
+            Expr::Var(Var::Global(slot)) => {
+                self.globals[*slot].append(&self.specials.convfmt, text);
             }
+            _ => {
+                let value = self.eval(e, out)?;
+                value.append(&self.specials.convfmt, text);
+            }
+        }
+        if text.len() > MAX_STRING {
+            bail!("awk: string is longer than {MAX_STRING} bytes");
+        }
+        Ok(())
+    }
+
+    fn text(&mut self, e: &Expr, out: &Output) -> Result<Bytes> {
+        let value = self.eval(e, out)?;
+        Ok(value.to_bytes(&self.specials.convfmt))
+    }
+
+    /// Numeric if both sides are numbers or look like them; otherwise bytewise.
+    fn compare(&self, op: BinOp, a: &Value, b: &Value) -> bool {
+        let ordering = match (a.as_number(), b.as_number()) {
+            (Some(a), Some(b)) => a.partial_cmp(&b),
+            _ => {
+                let a = a.to_bytes(&self.specials.convfmt);
+                let b = b.to_bytes(&self.specials.convfmt);
+                Some(a.cmp(&b))
+            }
+        };
+        // NaN is unordered: only `!=` holds.
+        let Some(ordering) = ordering else {
+            return matches!(op, BinOp::Ne);
+        };
+        match op {
+            BinOp::Lt => ordering == Ordering::Less,
+            BinOp::Le => ordering != Ordering::Greater,
+            BinOp::Gt => ordering == Ordering::Greater,
+            BinOp::Ge => ordering != Ordering::Less,
+            BinOp::Ne => ordering != Ordering::Equal,
+            _ => ordering == Ordering::Equal,
         }
     }
 
-    fn array_key(&mut self, idx: &[Expr], out: &mut dyn Write) -> Result<String> {
-        let subsep = self.subsep();
-        let mut parts = Vec::with_capacity(idx.len());
-        for e in idx {
-            parts.push(self.eval(e, out)?.to_str(self.convfmt_raw()));
+    // -- calls ---------------------------------------------------------------
+
+    fn call(&mut self, function: usize, args: &[Expr], out: &Output) -> Result<Value> {
+        self.step()?;
+        if self.stack_base.abs_diff(stack_position()) > MAX_STACK {
+            bail!("awk: function calls are nested too deeply");
         }
-        Ok(parts.join(&subsep))
-    }
+        let prog = Rc::clone(&self.prog);
+        let function = &prog.functions[function];
 
-    // -- builtin functions --------------------------------------------------
-
-    fn call(&mut self, name: &str, args: &[Expr], out: &mut dyn Write) -> Result<Value> {
-        let arity_err = || anyhow!("awk: wrong number of arguments to {}()", name);
-        match name {
-            "sin" | "cos" | "exp" | "log" | "sqrt" | "int" => {
-                if args.len() != 1 {
-                    return Err(arity_err());
+        // Arguments are evaluated in the caller's frame, so build the new frame
+        // aside and switch to it afterwards.
+        let mut slots = Vec::with_capacity(function.params.len());
+        let mut owned = Vec::new();
+        for (i, &is_array) in function.params.iter().enumerate() {
+            slots.push(match (args.get(i), is_array) {
+                (Some(Expr::Var(var)), true) => Slot::Array(self.array(*var)?),
+                (Some(arg), _) => Slot::Scalar(self.eval(arg, out)?),
+                (None, false) => Slot::Scalar(Value::Uninit),
+                (None, true) => {
+                    let array = self.free_arrays.pop().unwrap_or_else(|| {
+                        self.arrays.push(Array::default());
+                        self.arrays.len() - 1
+                    });
+                    owned.push(array);
+                    Slot::Array(array)
                 }
-                let x = self.eval(&args[0], out)?.num();
-                Ok(Value::Num(match name {
-                    "sin" => x.sin(),
-                    "cos" => x.cos(),
-                    "exp" => x.exp(),
-                    "log" => x.ln(),
-                    "sqrt" => x.sqrt(),
-                    "int" => x.trunc(),
-                    _ => unreachable!(),
-                }))
-            }
-            "atan2" => {
-                if args.len() != 2 {
-                    return Err(arity_err());
-                }
-                let y = self.eval(&args[0], out)?.num();
-                let x = self.eval(&args[1], out)?.num();
-                Ok(Value::Num(y.atan2(x)))
-            }
-            "rand" => {
-                if !args.is_empty() {
-                    return Err(arity_err());
-                }
-                Ok(Value::Num(self.next_rand()))
-            }
-            "srand" => {
-                let prev = self.seed;
-                let new = if args.is_empty() {
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs() as f64)
-                        .unwrap_or(0.0)
-                } else {
-                    self.eval(&args[0], out)?.num()
-                };
-                self.seed = new;
-                self.rng = (new.to_bits()) ^ 0x2545_F491_4F6C_DD1D;
-                if self.rng == 0 {
-                    self.rng = 0x9E37_79B9_7F4A_7C15;
-                }
-                Ok(Value::Num(prev))
-            }
-            "length" => {
-                let s = if args.is_empty() {
-                    self.field0.clone()
-                } else {
-                    self.eval(&args[0], out)?.to_str(self.convfmt_raw())
-                };
-                Ok(Value::Num(s.chars().count() as f64))
-            }
-            "substr" => {
-                if args.len() != 2 && args.len() != 3 {
-                    return Err(arity_err());
-                }
-                let s: Vec<char> = self
-                    .eval(&args[0], out)?
-                    .to_str(self.convfmt_raw())
-                    .chars()
-                    .collect();
-                let m = self.eval(&args[1], out)?.num();
-                let start = (m.trunc() as i64).max(1) as usize; // 1-based
-                let len = s.len();
-                let from = start.saturating_sub(1);
-                let take = if args.len() == 3 {
-                    let n = self.eval(&args[2], out)?.num();
-                    // characters from position m for n chars, clamped
-                    let end = (m + n - 1.0).trunc() as i64;
-                    (end.max(0) as usize).min(len).saturating_sub(from)
-                } else {
-                    len.saturating_sub(from)
-                };
-                Ok(Value::Str(s.iter().skip(from).take(take).collect()))
-            }
-            "index" => {
-                if args.len() != 2 {
-                    return Err(arity_err());
-                }
-                let s = self.eval(&args[0], out)?.to_str(self.convfmt_raw());
-                let t = self.eval(&args[1], out)?.to_str(self.convfmt_raw());
-                let pos = match s.find(&t) {
-                    Some(byte_idx) => s[..byte_idx].chars().count() + 1,
-                    None => 0,
-                };
-                Ok(Value::Num(pos as f64))
-            }
-            "split" => {
-                if args.len() != 2 && args.len() != 3 {
-                    return Err(arity_err());
-                }
-                let s = self.eval(&args[0], out)?.to_str(self.convfmt_raw());
-                let arr_name = match &args[1] {
-                    Expr::Var(n) => n.clone(),
-                    _ => return Err(anyhow!("awk: split() 2nd argument must be an array name")),
-                };
-                let fs = if args.len() == 3 {
-                    self.eval(&args[2], out)?.to_str(self.convfmt_raw())
-                } else {
-                    self.fs()
-                };
-                let parts = split_record(&s, &fs);
-                let map: HashMap<String, Value> = parts
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| ((i + 1).to_string(), Value::Str(p.clone())))
-                    .collect();
-                let n = map.len();
-                self.arrays.insert(arr_name, map);
-                Ok(Value::Num(n as f64))
-            }
-            "tolower" => {
-                if args.len() != 1 {
-                    return Err(arity_err());
-                }
-                Ok(Value::Str(
-                    self.eval(&args[0], out)?
-                        .to_str(self.convfmt_raw())
-                        .to_lowercase(),
-                ))
-            }
-            "toupper" => {
-                if args.len() != 1 {
-                    return Err(arity_err());
-                }
-                Ok(Value::Str(
-                    self.eval(&args[0], out)?
-                        .to_str(self.convfmt_raw())
-                        .to_uppercase(),
-                ))
-            }
-            "sprintf" => {
-                if args.is_empty() {
-                    return Err(arity_err());
-                }
-                let fmt = self.eval(&args[0], out)?.to_str(self.convfmt_raw());
-                let mut vals = Vec::with_capacity(args.len() - 1);
-                for a in &args[1..] {
-                    vals.push(self.eval(a, out)?);
-                }
-                Ok(Value::Str(sprintf(&fmt, &vals)?))
-            }
-            _ => Err(anyhow!("awk: unknown function '{}'", name)),
+            });
         }
-    }
-
-    /// xorshift64* — deterministic without `srand`, matching awk's fixed default
-    /// sequence; returns a value in [0, 1).
-    fn next_rand(&mut self) -> f64 {
-        let mut x = self.rng;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.rng = x;
-        let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
-        // top 53 bits → [0,1)
-        (r >> 11) as f64 / (1u64 << 53) as f64
+        let caller = std::mem::replace(&mut self.frame, self.locals.len());
+        self.locals.extend(slots);
+        let result = self.exec_all(&function.body, out);
+        self.locals.truncate(self.frame);
+        self.frame = caller;
+        for array in owned {
+            self.arrays[array] = Array::default();
+            self.free_arrays.push(array);
+        }
+        match result? {
+            Flow::Return(value) => Ok(value),
+            Flow::Normal => Ok(Value::Uninit),
+            // The call may be deep inside an expression, so leave as an error.
+            Flow::Next => Err(Unwind::Next.into()),
+            Flow::Exit => Err(Unwind::Exit.into()),
+            Flow::Break | Flow::Continue => unreachable!("rejected by the parser"),
+        }
     }
 }
 
-/// Split a record into fields per awk's `FS` rules: `" "` (default) splits on
-/// runs of whitespace with leading/trailing trimmed; a single character splits
-/// on each occurrence (keeping empties); any longer `FS` is a literal separator.
-fn split_record(s: &str, fs: &str) -> Vec<String> {
-    if fs == " " {
-        s.split_whitespace().map(|w| w.to_string()).collect()
-    } else if fs.is_empty() {
-        s.chars().map(|c| c.to_string()).collect()
-    } else if fs.chars().count() == 1 {
-        let c = fs.chars().next().unwrap();
-        if s.is_empty() {
-            Vec::new()
-        } else {
-            s.split(c).map(|w| w.to_string()).collect()
-        }
-    } else if s.is_empty() {
-        Vec::new()
-    } else {
-        s.split(fs).map(|w| w.to_string()).collect()
+/// Approximate position of the stack pointer.
+#[inline(never)]
+fn stack_position() -> usize {
+    let marker = 0u8;
+    std::hint::black_box(&marker) as *const u8 as usize
+}
+
+impl BinOp {
+    fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Lt | Self::Le | Self::Gt | Self::Ge | Self::Eq | Self::Ne
+        )
     }
 }
 
-fn eval_binary(op: BinOp, a: Value, b: Value) -> Result<Value> {
-    use BinOp::*;
+fn arithmetic(op: BinOp, a: f64, b: f64) -> Result<f64> {
     Ok(match op {
-        Add => Value::Num(a.num() + b.num()),
-        Sub => Value::Num(a.num() - b.num()),
-        Mul => Value::Num(a.num() * b.num()),
-        Div => {
-            let d = b.num();
-            if d == 0.0 {
-                return Err(anyhow!("division by zero"));
-            }
-            Value::Num(a.num() / d)
-        }
-        Mod => {
-            let d = b.num();
-            if d == 0.0 {
-                return Err(anyhow!("division by zero in %"));
-            }
-            Value::Num(a.num() % d)
-        }
-        Pow => Value::Num(a.num().powf(b.num())),
-        Lt | Le | Gt | Ge | Eq | Ne => {
-            let cmp = compare(&a, &b);
-            let r = match op {
-                Lt => cmp < 0,
-                Le => cmp <= 0,
-                Gt => cmp > 0,
-                Ge => cmp >= 0,
-                Eq => cmp == 0,
-                Ne => cmp != 0,
-                _ => unreachable!(),
-            };
-            Value::Num(if r { 1.0 } else { 0.0 })
-        }
+        BinOp::Add => a + b,
+        BinOp::Sub => a - b,
+        BinOp::Mul => a * b,
+        BinOp::Div if b == 0.0 => bail!("awk: division by zero"),
+        BinOp::Div => a / b,
+        BinOp::Mod if b == 0.0 => bail!("awk: division by zero in %"),
+        BinOp::Mod => a % b,
+        BinOp::Pow => a.powf(b),
+        _ => return Err(anyhow!("awk: comparison evaluated as arithmetic")),
     })
-}
-
-/// Awk comparison: numeric if both operands are numeric (a number or a numeric
-/// string), otherwise string comparison. Returns -1/0/1.
-fn compare(a: &Value, b: &Value) -> i32 {
-    if a.is_numeric() && b.is_numeric() {
-        let (x, y) = (a.num(), b.num());
-        if x < y {
-            -1
-        } else if x > y {
-            1
-        } else {
-            0
-        }
-    } else {
-        let (x, y) = (a.to_str("%.6g"), b.to_str("%.6g"));
-        match x.cmp(&y) {
-            std::cmp::Ordering::Less => -1,
-            std::cmp::Ordering::Equal => 0,
-            std::cmp::Ordering::Greater => 1,
-        }
-    }
 }

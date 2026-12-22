@@ -20,6 +20,9 @@ x/[0-9]+/ p
 x/[0-9]+/;p
 ```
 
+A `#` between commands starts a comment that runs to the end of the line, which is
+mainly useful in a program file read with `-f`.
+
 The spaced form is easier to read. A closing delimiter may be followed
 immediately by flags, so `g/error/ip` means a case-insensitive `g` followed by
 `p`, but `g/error/i p` leaves no doubt.
@@ -72,8 +75,8 @@ the `s` flag or `(?s)` is present. Look-around and regex backreferences are not
 supported. Backreferences in a replacement are supported because they refer to
 captures from a completed match.
 
-Plain case-sensitive literals skip the general regex engine and use the local
-SIMD/SWAR scanner. This is an implementation choice, not different syntax.
+Plain case-sensitive literals skip the general regex engine and use a vectorized
+substring search. This is an implementation choice, not different syntax.
 
 ## Flags
 
@@ -156,7 +159,7 @@ port=80
 
 Replace the complete bytes of every incoming view with `text`. The text is a
 literal replacement, not a regular expression. It understands `\n`, `\t`,
-`\r`, `\0`, `\\`, and an escaped delimiter.
+`\r`, `\0`, `\\`, `\xNN`, and an escaped delimiter.
 
 <!-- tested: language.change -->
 ```console
@@ -190,13 +193,25 @@ Replacement references are:
 | `\&` | one literal ampersand |
 | `\n`, `\t`, `\r`, `\\` | control character or backslash |
 | `\xNN` | byte written by two hexadecimal digits |
+| `\U`, `\L` | upper- or lowercase what follows, until `\E` |
+| `\u`, `\l` | upper- or lowercase the next character only |
 
 An unknown or optional nonparticipating capture expands to empty bytes. A NUL
 replacement is `\x00`; `\0` means the complete match.
 
-Mutations should not overlap. When they do, the stitcher sorts by start offset
-and drops a later mutation whose start lies inside bytes already replaced.
-Write pipelines so selected edit ranges are disjoint.
+<!-- tested: language.case -->
+```console
+$ printf 'nasa budget\n' | se 's/(\w+) (\w+)/\U$1\E \u$2/'
+NASA Budget
+```
+
+A substitution works on the view as edited so far: in `{ s/a/b/ s/b/c/ }` the
+second command sees the first one's `b`. `c` replaces the whole view, including
+earlier edits inside it. Selectors such as `x` and `g` always see the original
+input.
+
+Edits made through different, overlapping views do not combine. The one that
+starts first wins and the other is dropped, so select disjoint ranges.
 
 ## Actions
 
@@ -309,7 +324,9 @@ $ printf 'red green blue\n' | se 'x/[a-z]+/ r/, / p'
 red, green, blue
 ```
 
-The reduced value is output data, not an edit against source offsets. Large
+The reduced value is output data, not a range of the input, so `s`, `c`, `=`, and
+`+` cannot follow it and report an error. The same goes for the text `c` puts in
+the stream. Large
 reductions allocate a buffer proportional to the result.
 
 ## Structural tree navigation
@@ -375,7 +392,7 @@ selector for classification or policy.
 
 `@{ AWK_PROGRAM }` runs the bundled awk language with each incoming view as one
 record. The interpreter supplies fields, variables, arrays, arithmetic, control
-flow, printing, and common string/math functions.
+flow, functions, regex matching, printing, and string/math functions.
 
 ```text
 x/.*\n?/ @{ sum += $2 END { print sum } }
@@ -403,7 +420,8 @@ example.
 
 The parser rejects an unterminated delimiter, unknown command, unknown named
 modifier, missing block, invalid regex, fuzzy selector without a distance, and
-substitution occurrence zero. Runtime awk faults also make the process fail.
+substitution occurrence zero. Blocks may nest 200 deep. Runtime awk faults and
+failed writes also make the process fail. All of these exit with status 2.
 
 No-match selectors are not errors. They produce an empty view stream and a zero
-process status.
+process status, unless `--exit-status` asks for grep's status 1.

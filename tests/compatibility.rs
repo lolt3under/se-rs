@@ -433,7 +433,7 @@ static GREP_CASES: &[Case] = &[
         "grep/fillbuf-long-line",
         r"x/.*\n?/ g/hit/ p",
         b"no\nhit",
-        b"hit",
+        b"hit\n",
     ),
     ok(
         "grep.unterminated_nonmatching_line",
@@ -2023,7 +2023,7 @@ static AWK_CASES: &[Case] = &[
         "gawk numeric formatting",
         r"x/.*\n/ @{ print 1e20 }",
         b"z\n",
-        b"1e+20\n",
+        b"100000000000000000000\n",
     ),
     ok(
         "awk.regex_match_operator",
@@ -2091,12 +2091,6 @@ struct KnownFailure {
 // while the corresponding Case above continues to pin the desired behavior.
 static KNOWN_FAILURES: &[KnownFailure] = &[
     KnownFailure {
-        id: "grep.unterminated_matching_line",
-        actual_stdout: b"hit\n",
-        actual_success: true,
-        stderr_contains: "",
-    },
-    KnownFailure {
         id: "grep.ere_backreference",
         actual_stdout: b"",
         actual_success: false,
@@ -2107,114 +2101,6 @@ static KNOWN_FAILURES: &[KnownFailure] = &[
         actual_stdout: b"$\n",
         actual_success: true,
         stderr_contains: "",
-    },
-    KnownFailure {
-        id: "sed.uppercase_all_replacement",
-        actual_stdout: b"UabCde\n",
-        actual_success: true,
-        stderr_contains: "",
-    },
-    KnownFailure {
-        id: "sed.uppercase_next_replacement",
-        actual_stdout: b"uabCde\n",
-        actual_success: true,
-        stderr_contains: "",
-    },
-    KnownFailure {
-        id: "sed.lowercase_all_replacement",
-        actual_stdout: b"LAbCde\n",
-        actual_success: true,
-        stderr_contains: "",
-    },
-    KnownFailure {
-        id: "sed.lowercase_next_replacement",
-        actual_stdout: b"lAbCde\n",
-        actual_success: true,
-        stderr_contains: "",
-    },
-    KnownFailure {
-        id: "sed.case_conversion_end",
-        actual_stdout: b"UaEbCde\n",
-        actual_success: true,
-        stderr_contains: "",
-    },
-    KnownFailure {
-        id: "sed.chained_substitution",
-        actual_stdout: b"b\n",
-        actual_success: true,
-        stderr_contains: "",
-    },
-    KnownFailure {
-        id: "awk.fnr_single_input",
-        actual_stdout: b"\n\n",
-        actual_success: true,
-        stderr_contains: "",
-    },
-    KnownFailure {
-        id: "awk.fs_multichar_regex",
-        actual_stdout: b"1 a,,b:c  \n",
-        actual_success: true,
-        stderr_contains: "",
-    },
-    KnownFailure {
-        id: "awk.numeric_string_comparison",
-        actual_stdout: b"1 0\n",
-        actual_success: true,
-        stderr_contains: "",
-    },
-    KnownFailure {
-        id: "awk.length_record",
-        actual_stdout: b"\n",
-        actual_success: true,
-        stderr_contains: "",
-    },
-    KnownFailure {
-        id: "awk.index_unicode",
-        actual_stdout: b"0\n",
-        actual_success: true,
-        stderr_contains: "",
-    },
-    KnownFailure {
-        id: "awk.printf_dynamic_width",
-        actual_stdout: b"",
-        actual_success: false,
-        stderr_contains: "unsupported printf conversion '%*'",
-    },
-    KnownFailure {
-        id: "awk.convfmt",
-        actual_stdout: b"0.333333\n",
-        actual_success: true,
-        stderr_contains: "",
-    },
-    KnownFailure {
-        id: "awk.ofmt",
-        actual_stdout: b"0.333333\n",
-        actual_success: true,
-        stderr_contains: "",
-    },
-    KnownFailure {
-        id: "awk.large_number_default_format",
-        actual_stdout: b"100000000000000000000\n",
-        actual_success: true,
-        stderr_contains: "",
-    },
-    KnownFailure {
-        id: "awk.regex_match_operator",
-        actual_stdout: b"",
-        actual_success: false,
-        stderr_contains: "unexpected character '~'",
-    },
-    KnownFailure {
-        id: "awk.gsub_builtin",
-        actual_stdout: b"",
-        actual_success: false,
-        stderr_contains: "unknown function 'gsub'",
-    },
-    KnownFailure {
-        id: "awk.user_function",
-        actual_stdout: b"",
-        actual_success: false,
-        stderr_contains: "unknown function 'twice'",
     },
 ];
 
